@@ -53,6 +53,9 @@ typedef struct {
     app_audio_bridge_stats_t stats;
     SemaphoreHandle_t stats_lock;
     bool initialized;
+    /** Counts microphone read failures so the loopback can report them
+     *  periodically instead of on every 5 ms iteration. */
+    uint32_t read_failures;
 
     uint8_t *hw_in;        /* IO_CHUNK_BYTES */
     uint8_t *mono48k;      /* HW_SAMPLES * 2 */
@@ -191,7 +194,14 @@ esp_err_t app_audio_bridge_loopback_once(void) {
     /* 1) Microphone: 48 kHz / 16-bit / stereo, one 60 ms block. */
     int ret = esp_codec_dev_read(s_bridge.mic, s_bridge.hw_in, IO_CHUNK_BYTES);
     if (ret != IO_CHUNK_BYTES) {
-        ESP_LOGE(TAG, "codec read returned %d (expected %d)", ret, IO_CHUNK_BYTES);
+        /* The loopback runs at ~200 Hz. Logging every failed read flooded the
+         * 8 KiB ESP-Iris pre-crash ring within a second and hid the transport
+         * evidence, so report one failure in every ~5 s instead. */
+        if ((s_bridge.read_failures % 83u) == 0u) {
+            ESP_LOGE(TAG, "codec read returned %d (expected %d), n=%lu", ret,
+                     IO_CHUNK_BYTES, (unsigned long)s_bridge.read_failures);
+        }
+        ++s_bridge.read_failures;
         return ESP_FAIL;
     }
 

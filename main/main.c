@@ -8,6 +8,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 
+#include "app_assistant_state.h"
 #include "app_audio_bridge.h"
 #include "app_config.h"
 #include "app_display.h"
@@ -91,12 +92,31 @@ static bool s_reprovisioning;
 /** Set by the picker's BACK control (render task), consumed by
  *  wifi_picker_task. */
 static volatile bool s_picker_back_pending;
+/** Downlink audio frames received on the websocket; evidence for the playback
+ *  stage before any decoder exists. */
+static volatile uint32_t s_audio_frames_rx;
+
+/** UI sink for the shared assistant state. This is the only place the status
+ *  label is written, so every task's transition lands on the screen whether it
+ *  came from Wi-Fi, the cloud session or the audio path. */
+static void on_state_changed(app_assistant_state_t state, const char *detail,
+                             void *ctx) {
+    (void)state;
+    (void)ctx;
+    if (application.status_ui != NULL) {
+        app_status_ui_set_status(application.status_ui, detail);
+    }
+}
 
 static void set_status(const char *s) {
-    if (application.status_ui) {
-        app_status_ui_set_status(application.status_ui, s);
-    }
+    app_assistant_state_set_detail(s);
     ESP_LOGI(TAG, "STATUS: %s", s);
+}
+
+/** Transition the shared state; the listener updates the status label. */
+static void set_state(app_assistant_state_t state, const char *detail) {
+    app_assistant_state_set(state, detail);
+    ESP_LOGI(TAG, "STATE: %s (%s)", app_assistant_state_name(state), detail);
 }
 
 /** Connectivity line. Separate from set_status() so a later stage (OTA,
@@ -125,11 +145,11 @@ static void request_change_network(void) {
     const esp_err_t err = app_wifi_prov_start_config_ap();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "config AP unavailable: %s", esp_err_to_name(err));
-        set_status("Change network failed");
+        set_state(APP_AS_ERROR, "Change network failed");
         return;
     }
     set_wifi("Wi-Fi off - choose a network");
-    set_status("Selecting network");
+    set_state(APP_AS_PROVISIONING, "Selecting network");
     show_wifi_scene();
 }
 
@@ -349,7 +369,7 @@ static void cancel_network_change(void) {
         return;   // nothing was interrupted
     }
     if (was_changing || s_ever_connected) {
-        set_status("Restoring Wi-Fi");
+        set_state(APP_AS_WIFI_CONNECTING, "Restoring Wi-Fi");
         if (app_wifi_prov_start() != ESP_OK) {
             ESP_LOGW(TAG, "could not restore the station");
         }
@@ -357,7 +377,7 @@ static void cancel_network_change(void) {
     }
     // First-time provisioning: no saved network to restore. The portal stays
     // up and CHANGE WIFI on this page is the way back into the picker.
-    set_status("Provisioning - pick a network here");
+    set_state(APP_AS_PROVISIONING, "Provisioning - pick a network here");
 }
 
 /** Drain connect results. Runs on the assistant task, never on the render
@@ -420,7 +440,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                     app_status_ui_set_code(application.status_ui, code);
                 }
                 s_awaiting_binding = true;
-                set_status("Waiting for binding");
+                set_state(APP_AS_ACTIVATING, "Waiting for binding");
                 ESP_LOGI(TAG, "ACTIVATION CODE: %s", code);
             }
             break;
@@ -431,24 +451,49 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                 // invites a second, rejected entry.
                 app_status_ui_set_code(application.status_ui, "");
             }
-            set_status("Bound");
+            set_state(APP_AS_WIFI_READY, "Bound");
             ESP_LOGI(TAG, "device bound to the account");
             break;
         case APP_XZ_EVT_TRANSPORT_MQTT:
-            /* The OTA response carries both an activation object and mqtt
-             * credentials for an unbound device, and this event is emitted
-             * last -- setting the status unconditionally would erase the
-             * "Waiting for binding" instruction while the code is still on
-             * screen. */
-            if (!s_awaiting_binding) {
-                set_status("Bound - MQTT transport");
+            /* The server also offers MQTT; this product uses the websocket, so
+             * this is informational only. It must not touch the status line:
+             * the binding instruction or the websocket stage owns that. */
+            ESP_LOGI(TAG, "server offered MQTT as well; staying on websocket");
+            break;
+        case APP_XZ_EVT_WS_TEXT: {
+            /* Stage S1: prove the server's text reaches the screen. The full
+             * text stays in the log; the label gets a bounded prefix. */
+            char line[40];
+            const int keep = (data != NULL && len > 0)
+                                 ? (int)(len > 26 ? 26 : len) : 0;
+            snprintf(line, sizeof(line), "RX: %.*s", keep,
+                     (data != NULL) ? data : "");
+            set_status(line);
+            break;
+        }
+        case APP_XZ_EVT_WS_AUDIO:
+            /* Groundwork for the playback stage: count what arrives so the
+             * downlink can be verified before any decoder exists. 60 ms frames
+             * mean ~16 per second; report roughly once per second. */
+            ++s_audio_frames_rx;
+            if ((s_audio_frames_rx % 16u) == 1u) {
+                char line[32];
+                snprintf(line, sizeof(line), "RX audio %lu frames",
+                         (unsigned long)s_audio_frames_rx);
+                set_status(line);
             }
             break;
         case APP_XZ_EVT_WS_CONNECTED:
-            set_status("WebSocket connected");
+            set_state(APP_AS_ONLINE_IDLE, "WebSocket connected");
             break;
         case APP_XZ_EVT_WS_HELLO_TIMEOUT:
-            set_status("Hello timeout");
+            set_state(APP_AS_ERROR, "Hello timeout");
+            break;
+        case APP_XZ_EVT_WS_DISCONNECTED:
+            /* The client reconnects on its own; report the gap without
+             * pretending the session ended for good. */
+            ESP_LOGW(TAG, "websocket disconnected");
+            set_status("WS reconnecting");
             break;
         case APP_XZ_EVT_OTA_FAIL: {
             /* Show which layer failed: a DNS/TLS/socket error and a rejecting
@@ -475,12 +520,12 @@ static void on_wifi_event(app_wifi_prov_event_t event, const char *data, void *c
             // No saved network: the device is its own AP. Offer the on-device
             // picker, and keep the phone portal as the documented fallback.
             set_wifi("Wi-Fi off - choose a network");
-            set_status("Provisioning - pick a network here");
+            set_state(APP_AS_PROVISIONING, "Provisioning - pick a network here");
             show_wifi_scene();
             break;
         case APP_WIFI_PROV_CONNECTING:
             set_wifi("Wi-Fi connecting");
-            set_status("Connecting to Wi-Fi");
+            set_state(APP_AS_WIFI_CONNECTING, "Connecting to Wi-Fi");
             break;
         case APP_WIFI_PROV_CONNECTED: {
             s_ever_connected = true;
@@ -498,7 +543,7 @@ static void on_wifi_event(app_wifi_prov_event_t event, const char *data, void *c
              * this a restored connection leaves the status line stuck on the
              * in-progress wording, because nothing else owns it once the
              * assistant sequence has finished. */
-            set_status("Connected");
+            set_state(APP_AS_WIFI_READY, "Connected");
             break;
         }
         case APP_WIFI_PROV_DISCONNECTED:
@@ -540,7 +585,7 @@ static void audio_loopback_task(void *arg) {
 
 static void assistant_task(void *arg) {
     (void)arg;
-    set_status("Starting");
+    set_state(APP_AS_BOOT, "Starting");
 
     /* P2: wait for station connectivity (user may need to provision first).
      *
@@ -559,7 +604,7 @@ static void assistant_task(void *arg) {
             reported_wait = true;
             ESP_LOGW(TAG, "still unprovisioned after %d s; keeping the portal open",
                      WIFI_WAIT_TIMEOUT_MS / 1000);
-            set_status("Waiting for Wi-Fi");
+            set_state(APP_AS_PROVISIONING, "Waiting for Wi-Fi");
             // Saved credentials that never associate may not produce a
             // disconnect event. The picker is the only provisioning path, so
             // offer it instead of waiting forever on the status page.
@@ -586,7 +631,7 @@ static void assistant_task(void *arg) {
         .event_ctx = NULL,
     };
     if (app_xiaozhi_init(&xz_cfg) != ESP_OK) {
-        set_status("Client init failed");
+        set_state(APP_AS_ERROR, "Client init failed");
         vTaskDelete(NULL);
         return;
     }
@@ -596,9 +641,9 @@ static void assistant_task(void *arg) {
 
     /* P3: OTA query -> activation loop -> refreshed OTA config. */
     app_xiaozhi_ota_t ota;
-    set_status("Querying OTA");
+    set_state(APP_AS_WIFI_READY, "Querying OTA");
     if (app_xiaozhi_ota_query(&ota) != ESP_OK) {
-        set_status("OTA query failed");
+        set_state(APP_AS_ERROR, "OTA query failed");
         vTaskDelete(NULL);
         return;
     }
@@ -625,7 +670,7 @@ static void assistant_task(void *arg) {
              * (the code is stable per device until it is redeemed). */
             ESP_LOGW(TAG, "activation still pending after %d s; code kept on screen",
                      (ACTIVATE_POLL_MAX * ACTIVATE_POLL_DELAY_MS) / 1000);
-            set_status("Waiting for binding");
+            set_state(APP_AS_ACTIVATING, "Waiting for binding");
             vTaskDelete(NULL);
             return;
         }
@@ -634,26 +679,30 @@ static void assistant_task(void *arg) {
     /* P4: WebSocket hello handshake (skipped if OTA prefers MQTT). The status
      * is left to the event handler: it gates the transport message while a
      * binding instruction is still on screen. */
-    set_status("Connecting WebSocket");
+    set_state(APP_AS_WIFI_READY, "Connecting WebSocket");
     esp_err_t ws_err = app_xiaozhi_ws_connect(&ota);
     if (ws_err == ESP_ERR_NOT_SUPPORTED) {
         ESP_LOGW(TAG, "MQTT path selected by server; WS handshake skipped this step");
     } else if (ws_err != ESP_OK) {
         ESP_LOGE(TAG, "wss handshake failed: %s", esp_err_to_name(ws_err));
-        set_status("WebSocket failed");
+        set_state(APP_AS_ERROR, "WebSocket failed");
     }
 
     /* P5: local audio loopback regardless of cloud result (validates the chain). */
     if (app_audio_bridge_init() == ESP_OK) {
         xTaskCreate(audio_loopback_task, "audio_lb", 6144, NULL, 5, NULL);
     } else {
-        set_status("Audio init failed");
+        set_state(APP_AS_ERROR, "Audio init failed");
     }
 
     vTaskDelete(NULL);
 }
 
 void app_main(void) {
+    // Shared state first: every later stage writes it and the UI subscribes.
+    ESP_ERROR_CHECK(app_assistant_state_init());
+    ESP_ERROR_CHECK(app_assistant_state_subscribe(on_state_changed, NULL));
+
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_iris_boot_probe());
     iris_ota_support_start();
 
@@ -671,7 +720,7 @@ void app_main(void) {
     ESP_ERROR_CHECK(esp_gsp_esp_lcd_start(&config, &display, &application.ui));
     ESP_ERROR_CHECK(iris_screen_mirror_attach(application.ui));
     app_status_ui_create(application.ui, &application.status_ui);
-    set_status("Booting");
+    set_state(APP_AS_BOOT, "Booting");
     set_wifi("Wi-Fi starting");
     /* One application callback per GSP instance: this dispatcher routes the
      * status page's CHANGE WIFI control and the picker's taps. Register before

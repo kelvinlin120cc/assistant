@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "cJSON.h"
+#include "esp_crt_bundle.h"
 #include "esp_log.h"
 
 #include "xiaozhi_internal.h"
@@ -62,6 +63,27 @@ static bool is_valid_server_hello(const char *data, int len) {
     return valid;
 }
 
+/** Send the device hello. Called from the CONNECTED event, not from
+ *  app_xiaozhi_ws_connect(): esp_websocket_client_start() only schedules the
+ *  connection, so sending right after it fails with "Websocket client is not
+ *  connected" (observed: the send failed ~640 ms before the socket was up).
+ *  Sending here also re-handshakes after an automatic reconnect. */
+static void send_hello(void) {
+    char *hello = build_hello();
+    if (hello == NULL) {
+        return;
+    }
+    const int sent = app_xiaozhi_ws_send_text(hello);
+    free(hello);
+    if (sent < 0) {
+        ESP_LOGE(TAG, "hello send failed");
+        return;
+    }
+    ESP_LOGI(TAG, "hello sent: type=hello version=1 transport=websocket audio=%s/%d/%d/%d",
+             APP_XIAOZHI_AUDIO_FORMAT, APP_XIAOZHI_SAMPLE_RATE, APP_XIAOZHI_CHANNELS,
+             APP_XIAOZHI_FRAME_DURATION);
+}
+
 void xiaozhi_ws_event_handler(void *handler_arg, esp_event_base_t base,
                               int32_t event_id, void *event_data) {
     (void)handler_arg;
@@ -70,6 +92,7 @@ void xiaozhi_ws_event_handler(void *handler_arg, esp_event_base_t base,
 
     if (event_id == WEBSOCKET_EVENT_CONNECTED) {
         ESP_LOGI(TAG, "wss transport connected");
+        send_hello();
         return;
     }
     if (event_id == WEBSOCKET_EVENT_DISCONNECTED) {
@@ -110,10 +133,16 @@ esp_err_t app_xiaozhi_ws_connect(const app_xiaozhi_ota_t *ota) {
     if (!ota || !ota->websocket_url[0]) {
         return ESP_ERR_INVALID_ARG;
     }
+    /* Transport choice (product decision, 2026-12-13): use the websocket.
+     *
+     * The OTA response carries both an mqtt object and this wss URL + token.
+     * The published contract only says "presence of mqtt means prefer MQTT",
+     * and the MQTT audio framing is not part of the documented protocol, while
+     * the websocket flow (hello, raw Opus frames) is. This device therefore
+     * takes the websocket path even when the mqtt object is present; the event
+     * is still emitted so logs and the UI can say what the server offered. */
     if (ota->has_mqtt_object) {
-        ESP_LOGW(TAG, "OTA response carried mqtt object; official contract prefers MQTT. "
-                      "WS path skipped (TRANSPORT_MQTT already emitted).");
-        return ESP_ERR_NOT_SUPPORTED;
+        ESP_LOGI(TAG, "OTA offers mqtt as well; using the websocket transport");
     }
 
     // v2.6.0: token gets "Bearer " prefix when it contains no space.
@@ -142,7 +171,16 @@ esp_err_t app_xiaozhi_ws_connect(const app_xiaozhi_ota_t *ota) {
         .task_stack = 6144,
         .buffer_size = 4096,
         .network_timeout_ms = APP_XIAOZHI_HELLO_TIMEOUT_MS,
-        .disable_auto_reconnect = true,
+        /* wss with mandatory verification (CONFIG_ESP_TLS_INSECURE is off)
+         * fails the TLS setup without a trust anchor, exactly like the HTTPS
+         * OTA client did. */
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        /* Let the client itself recover a dropped link; the session tokens stay
+         * valid for the life of the OTA config. The application still observes
+         * WEBSOCKET_EVENT_DISCONNECTED and reports it, and a reconnect produces
+         * a fresh CONNECTED event. */
+        .disable_auto_reconnect = false,
+        .reconnect_timeout_ms = 3000,
     };
 
     xSemaphoreTake(ctx->ws_mutex, portMAX_DELAY);
@@ -166,19 +204,8 @@ esp_err_t app_xiaozhi_ws_connect(const app_xiaozhi_ota_t *ota) {
     }
     ESP_LOGI(TAG, "wss connecting to %s", ota->websocket_url);
 
-    char *hello = build_hello();
-    if (!hello) {
-        return ESP_ERR_NO_MEM;
-    }
-    int sent = app_xiaozhi_ws_send_text(hello);
-    ESP_LOGI(TAG, "hello sent: type=hello version=1 transport=websocket audio=%s/%d/%d/%d",
-             APP_XIAOZHI_AUDIO_FORMAT, APP_XIAOZHI_SAMPLE_RATE,
-             APP_XIAOZHI_CHANNELS, APP_XIAOZHI_FRAME_DURATION);
-    free(hello);
-    if (sent < 0) {
-        return ESP_FAIL;
-    }
-
+    /* The hello is sent by the CONNECTED event handler: this function only
+     * waits for the resulting server hello. */
     EventBits_t bits = xEventGroupWaitBits(ctx->hello_events, XIAOZHI_HELLO_BIT,
                                            pdTRUE, pdFALSE,
                                            pdMS_TO_TICKS(APP_XIAOZHI_HELLO_TIMEOUT_MS));
