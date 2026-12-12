@@ -1,0 +1,64 @@
+{
+  "screen": "assistant_status",
+  "w": 480,
+  "h": 480,
+  "screen_bg": "#F6F6F3",
+  "font": "fonts/DejaVuSans.ttf",
+  "default_font_size": 20,
+  "swipe": false,
+  "objects": [
+    {
+      "type": "label",
+      "parent": -1,
+      "x": 30,
+      "y": 40,
+      "w": 420,
+      "h": 40,
+      "text": "XIAOZHI ASSISTANT",
+      "font_size": 30,
+      "fg_color": "#101010",
+      "font": "fonts/DejaVuSans-Bold.ttf"
+    },
+    {
+      "type": "label",
+      "parent": -1,
+      "x": 30,
+      "y": 110,
+      "w": 420,
+      "h": 40,
+      "text": "STATUS",
+      "font_size": 22,
+      "fg_color": "#70706C",
+      "name": "status_label",
+      "bind": "status_label",
+      "font_charset": " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    },
+    {
+      "type": "label",
+      "parent": -1,
+      "x": 30,
+      "y": 190,
+      "w": 420,
+      "h": 40,
+      "text": "DEVICE CODE",
+      "font_size": 22,
+      "fg_color": "#70706C"
+    },
+    {
+      "type": "label",
+      "parent": -1,
+      "x": 30,
+      "y": 235,
+      "w": 420,
+      "h": 120,
+      "text": "------",
+      "font_size": 92,
+      "fg_color": "#FF4C01",
+      "font": "fonts/DejaVuSans-Bold.ttf",
+      "name": "activation_code",
+      "bind": "activation_code",
+      "font_charset": "0123456789-",
+      "text_align": "center"
+    }
+  ]
+}

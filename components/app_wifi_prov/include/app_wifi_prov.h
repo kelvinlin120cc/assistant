@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <stdbool.h>
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Wi-Fi provisioning states reported to the composition root. */
+typedef enum {
+    APP_WIFI_PROV_SCANNING = 0,
+    APP_WIFI_PROV_CONNECTING,
+    APP_WIFI_PROV_CONNECTED,
+    APP_WIFI_PROV_DISCONNECTED,
+    APP_WIFI_PROV_CONFIG_ENTER,   /**< SoftAP + captive portal is up (192.168.4.1). */
+    APP_WIFI_PROV_CONFIG_EXIT,    /**< Credentials saved; portal is closing. */
+} app_wifi_prov_event_t;
+
+/** One visible access point for the on-device picker.
+ *  Deliberately flat and esp_wifi-free so UI code never includes driver headers. */
+typedef struct {
+    char ssid[33];      /**< NUL-terminated; 32 is the 802.11 maximum. */
+    int8_t rssi;        /**< dBm, negative; closer to 0 is stronger. */
+    uint8_t authmode;   /**< WIFI_AUTH_OPEN means no password prompt is needed. */
+    uint8_t channel;
+} app_wifi_prov_ap_t;
+
+/** Maximum entries app_wifi_prov_get_ap_list() will ever return. */
+#define APP_WIFI_PROV_AP_LIST_MAX 24
+
+/** SoftAP SSID prefix. The underlying WifiManager appends "-<4 hex MAC
+ *  digits>", so this value must NOT end with a dash: "XIAOZHI-" produced the
+ *  confusing "XIAOZHI--08F2", which never matched the on-screen instruction. */
+#define APP_WIFI_PROV_AP_SSID_PREFIX "XIAOZHI"
+
+
+/** Event callback. Runs on the Wi-Fi event task; keep handlers short. */
+typedef void (*app_wifi_prov_cb_t)(app_wifi_prov_event_t event, const char *data, void *ctx);
+
+/** Configuration for the provisioning wrapper. */
+typedef struct {
+    const char *ap_ssid_prefix;  /**< SoftAP SSID prefix; APP_WIFI_PROV_AP_SSID_PREFIX when NULL. */
+    const char *language;        /**< Portal language; default "zh-CN" when NULL. */
+    app_wifi_prov_cb_t on_event;
+    void *event_ctx;
+} app_wifi_prov_config_t;
+
+/** Initialize NVS/event loop dependencies and the underlying WifiManager.
+ * Call once at boot. Returns ESP_OK on success; output unchanged on failure. */
+esp_err_t app_wifi_prov_init(const app_wifi_prov_config_t *config);
+
+/** Start station mode with saved credentials, or SoftAP portal when none exist.
+ * Non-blocking. Must be called after app_wifi_prov_init(). */
+esp_err_t app_wifi_prov_start(void);
+
+/** True once the station has a valid IP. */
+bool app_wifi_prov_is_connected(void);
+
+/** Hardware MAC in "aa:bb:cc:dd:ee:ff" form; copies at most out_len-1 bytes. */
+esp_err_t app_wifi_prov_get_mac(char *out, size_t out_len);
+
+/** The SoftAP SSID this device actually starts, e.g. "XIAOZHI-08F2".
+ *
+ *  The UI cannot name it from the compiled scene: the suffix comes from the
+ *  MAC. Derives the same string the underlying configuration AP uses, so the
+ *  on-screen instruction matches what a phone sees. Writes an empty string and
+ *  returns an error when the MAC is unavailable. Needs out_len >= 13 bytes. */
+esp_err_t app_wifi_prov_format_ap_ssid(char *out, size_t out_len);
+
+/** Snapshot of the current AP scan, filtered and sorted strongest-first.
+ *
+ * Reads the scan results that the config AP already refreshes every 10 s
+ * (APSTA mode), so this never triggers a scan itself and never contends for
+ * the driver lock. Duplicate SSIDs are collapsed to their strongest BSS, and
+ * hidden (empty-SSID) networks are dropped.
+ *
+ * @param out      Destination array; may be NULL when @p cap is 0.
+ * @param cap      Capacity of @p out in entries.
+ * @return         Number of entries written (0 when config AP is inactive,
+ *                 still scanning, or nothing is in range).
+ */
+size_t app_wifi_prov_get_ap_list(app_wifi_prov_ap_t *out, size_t cap);
+
+/** Validate credentials and persist them on success.
+ *
+ * BLOCKING for up to ~10 s (25 s on 5 GHz-capable targets) while the driver
+ * associates; never call this from the UI/render task. On success the
+ * credentials are already in NVS but the station is left DISCONNECTED — call
+ * app_wifi_prov_start() to establish the connection that actually persists.
+ *
+ * @return ESP_OK when the AP accepted the credentials, ESP_ERR_INVALID_ARG
+ *         for empty/oversized input, ESP_ERR_INVALID_STATE when the config AP
+ *         is not running, ESP_FAIL when association was rejected.
+ */
+esp_err_t app_wifi_prov_connect(const char *ssid, const char *password);
+
+/** True when the config AP (and therefore on-device picking) is available. */
+bool app_wifi_prov_is_config_mode(void);
+
+#ifdef __cplusplus
+}
+#endif

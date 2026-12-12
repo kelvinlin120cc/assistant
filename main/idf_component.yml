@@ -1,0 +1,21 @@
+dependencies:
+  idf: ">=6.2"
+  esp-mosaico-bsp:
+    version: "*"
+    override_path: "../../../submodule/esp-mosaico-bsp/components/esp-mosaico-bsp"
+  esp_iris:
+    version: "*"
+    override_path: "../../../submodule/esp-mosaico-utils/ESP-Iris/components/esp_iris"
+  espressif/esp-gsp: "==1.5.1"
+  # The BSP display adapter uses headers deprecated by LVGL 9.6.
+  lvgl/lvgl: "==9.5.0"
+
+  # --- P1: xiaozhi protocol dependency resolution probe (do not loosen on conflict) ---
+  espressif/esp_codec_dev: "~1.6.2"
+  espressif/esp_audio_codec: "~2.5.0"
+  espressif/esp_audio_effects: "~1.3.0"
+  78/esp-wifi-connect: "~3.3.3"
+  espressif/button: "~4.2.1"
+  # P4 wss transport: esp_http_client has no WebSocket support in IDF 6.2;
+  # xiaozhi v2.6.0 uses a transport abstraction backed by this client.
+  espressif/esp_websocket_client: "^1.8.0"
