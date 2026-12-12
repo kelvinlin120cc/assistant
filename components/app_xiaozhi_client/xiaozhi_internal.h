@@ -25,6 +25,7 @@ typedef struct {
     EventGroupHandle_t hello_events;  // Bit0 = valid server hello received.
     esp_mqtt_client_handle_t mqtt;
     EventGroupHandle_t mqtt_events;   // Bit0 = broker connection established.
+    char mqtt_publish_topic[64];      // Device -> server topic from the OTA config.
 } xiaozhi_ctx_t;
 
 #define XIAOZHI_HELLO_BIT (1 << 0)

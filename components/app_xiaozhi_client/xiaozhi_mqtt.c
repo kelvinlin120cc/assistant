@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "mqtt_client.h"
@@ -51,6 +52,81 @@ static void derive_p2p_topic(const char *mac, char *out, size_t out_len) {
     snprintf(out, out_len, "devices/p2p/%s", norm);
 }
 
+/** Publish one JSON document on the device -> server topic. */
+static int publish_json(const char *json) {
+    xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
+    if (ctx->mqtt == NULL || json == NULL) {
+        return -1;
+    }
+    const char *topic = ctx->mqtt_publish_topic[0] ? ctx->mqtt_publish_topic
+                                                   : "device-server";
+    return esp_mqtt_client_publish(ctx->mqtt, topic, json, (int)strlen(json), 0, 0);
+}
+
+/** Answer one MCP request as the MCP server the device is expected to be.
+ *
+ *  The server opens JSON-RPC over MQTT right after the broker connection:
+ *  initialize (id 10000), notifications/initialized, then tools/list. The
+ *  session is dropped if the device stays silent, and -- observed on the device
+ *  and reproduced from a PC client -- also dropped if the device sends the
+ *  websocket-style {"type":"hello"} message, so the hello is not used here. */
+static void handle_mcp_message(const char *json, size_t len) {
+    cJSON *root = cJSON_ParseWithLength(json, len);
+    if (root == NULL) {
+        return;
+    }
+    cJSON *type = cJSON_GetObjectItem(root, "type");
+    cJSON *payload = cJSON_GetObjectItem(root, "payload");
+    if (!cJSON_IsString(type) || !cJSON_IsObject(payload) ||
+            strcmp(type->valuestring, "mcp") != 0) {
+        cJSON_Delete(root);
+        return;
+    }
+
+    cJSON *method = cJSON_GetObjectItem(payload, "method");
+    cJSON *id = cJSON_GetObjectItem(payload, "id");
+    const char *name = cJSON_IsString(method) ? method->valuestring : "";
+
+    if (strcmp(name, "initialize") == 0) {
+        cJSON *reply = cJSON_CreateObject();
+        if (reply != NULL) {
+            cJSON_AddStringToObject(reply, "type", "mcp");
+            cJSON *inner = cJSON_AddObjectToObject(reply, "payload");
+            cJSON_AddStringToObject(inner, "jsonrpc", "2.0");
+            if (cJSON_IsNumber(id)) {
+                cJSON_AddNumberToObject(inner, "id", id->valuedouble);
+            }
+            cJSON *result = cJSON_AddObjectToObject(inner, "result");
+            cJSON_AddStringToObject(result, "protocolVersion", "2024-11-05");
+            cJSON_AddObjectToObject(result, "capabilities");
+            cJSON *info = cJSON_AddObjectToObject(result, "serverInfo");
+            cJSON_AddStringToObject(info, "name", "esp-mosaico-assistant");
+            cJSON_AddStringToObject(info, "version", "1.0.0");
+            char *text = cJSON_PrintUnformatted(reply);
+            if (text != NULL) {
+                publish_json(text);
+                ESP_LOGI(TAG, "answered mcp initialize (id=%.0f)", id->valuedouble);
+                free(text);
+            }
+            cJSON_Delete(reply);
+        }
+    } else if (strcmp(name, "tools/list") == 0) {
+        xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
+        char reply[160];
+        const int rid = cJSON_IsNumber(id) ? (int)id->valuedouble : 0;
+        snprintf(reply, sizeof(reply),
+                 "{\"type\":\"mcp\",\"payload\":{\"jsonrpc\":\"2.0\",\"id\":%d,"
+                 "\"result\":{\"tools\":[]}}}", rid);
+        (void)ctx;
+        publish_json(reply);
+        ESP_LOGI(TAG, "answered mcp tools/list (id=%d, no tools)", rid);
+    } else {
+        ESP_LOGI(TAG, "mcp notification/other: %s", name);
+    }
+
+    cJSON_Delete(root);
+}
+
 void xiaozhi_mqtt_event_handler(void *handler_arg, esp_event_base_t base,
                                 int32_t event_id, void *event_data) {
     (void)handler_arg;
@@ -79,11 +155,19 @@ void xiaozhi_mqtt_event_handler(void *handler_arg, esp_event_base_t base,
             if (ev->data == NULL || ev->data_len <= 0) {
                 break;
             }
+            if (ev->total_data_len > ev->data_len) {
+                /* Large payloads arrive in fragments. Audio will need reassembly;
+                 * control messages are small enough to arrive whole. */
+                ESP_LOGW(TAG, "fragmented payload %d/%d", ev->data_len,
+                         ev->total_data_len);
+            }
             ESP_LOGI(TAG, "mqtt data topic=%.*s len=%d",
                      (int)(ev->topic_len > 0 ? ev->topic_len : 0),
                      ev->topic != NULL ? ev->topic : "", ev->data_len);
+            handle_mcp_message(ev->data, (size_t)ev->data_len);
             /* Forwarded through the session-event name: the payload is what the
-             * transport delivered, JSON control for now and audio later. */
+             * transport delivered. The UI shows a bounded prefix, so MCP
+             * handshake traffic also proves the session without extra plumbing. */
             xiaozhi_emit(APP_XZ_EVT_WS_TEXT, ev->data, (size_t)ev->data_len);
             break;
         case MQTT_EVENT_ERROR: {
@@ -159,29 +243,23 @@ esp_err_t app_xiaozhi_mqtt_connect(const app_xiaozhi_ota_t *ota) {
         }
     }
 
-    /* Announce the device on the OTA publish topic. The broker answered this
-     * with an MCP initialize request, which is the next stage's handshake. */
-    char *hello = xiaozhi_build_hello();
-    if (hello != NULL) {
-        const char *topic = ota->mqtt.publish_topic[0] ? ota->mqtt.publish_topic
-                                                       : "device-server";
-        const int msg_id = esp_mqtt_client_publish(ctx->mqtt, topic, hello,
-                                                   (int)strlen(hello), 0, 0);
-        ESP_LOGI(TAG, "hello published to %s -> msg_id=%d", topic, msg_id);
-        free(hello);
-    }
+    /* Publish topic for everything the device sends. It is copied into the
+     * context now so replies from the event handler do not need the OTA struct. */
+    snprintf(ctx->mqtt_publish_topic, sizeof(ctx->mqtt_publish_topic), "%s",
+             ota->mqtt.publish_topic[0] ? ota->mqtt.publish_topic : "device-server");
+
+    /* No websocket-style hello here. The MQTT session is opened by the server:
+     * it sends the MCP initialize request immediately after the subscription.
+     * Sending {"type":"hello"} on this transport makes the server drop the
+     * connection (verified on the device and from a PC client); the MCP reply
+     * in handle_mcp_message() is what keeps the session alive. */
 
     xiaozhi_emit(APP_XZ_EVT_MQTT_CONNECTED, NULL, 0);
     return ESP_OK;
 }
 
 int app_xiaozhi_mqtt_send_text(const char *text) {
-    xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
-    if (ctx->mqtt == NULL || text == NULL) {
-        return -1;
-    }
-    return esp_mqtt_client_publish(ctx->mqtt, "device-server", text,
-                                   (int)strlen(text), 0, 0);
+    return publish_json(text);
 }
 
 bool app_xiaozhi_mqtt_is_connected(void) {
