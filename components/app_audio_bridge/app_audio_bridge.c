@@ -31,6 +31,9 @@ static const char *TAG = "app_audio_bridge";
 /* Opus uplink format: 16 kHz / mono / 60 ms (v2.6.0 audio_params). */
 #define OPUS_RATE     16000
 #define OPUS_CHANNELS 1
+/** Maximum size of one Opus packet (RFC 6716); the encoder refuses a smaller
+ *  output buffer than the frame needs. */
+#define OPUS_MAX_FRAME_BYTES 1275U
 #define FRAME_MS      60
 
 /* Frame geometry is derived by app_audio_geometry, which has a host test that
@@ -61,6 +64,9 @@ typedef struct {
     uint8_t *mono48k;      /* HW_SAMPLES * 2 */
     uint8_t *mono16k;      /* OPUS_SAMPLES * 2 */
     uint8_t *opus_buf;     /* opus out frame size */
+    /** Bytes actually available in opus_buf. The encoder refuses a frame that
+     *  does not fit, and 60 ms at 16 kHz needs up to OPUS_MAX_FRAME_BYTES. */
+    uint32_t opus_out_capacity;
     uint8_t *decoded16k;   /* OPUS_SAMPLES * 2 */
     uint8_t *mono48k_back; /* HW_SAMPLES * 2 */
     uint8_t *stereo_out;   /* IO_CHUNK_BYTES */
@@ -167,7 +173,13 @@ esp_err_t app_audio_bridge_init(void) {
     s_bridge.hw_in = heap_caps_malloc(IO_CHUNK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_bridge.mono48k = heap_caps_malloc(HW_SAMPLES * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_bridge.mono16k = heap_caps_malloc(OPUS_SAMPLES * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_bridge.opus_buf = heap_caps_malloc(out_size > 0 ? out_size : 512,
+    /* The encoder needs room for a whole 60 ms frame: it rejected a 512-byte
+     * buffer with "need larger than 775". Reserve the protocol maximum instead
+     * of the value reported at open time, which was too small. */
+    s_bridge.opus_out_capacity = (out_size > 0 && (uint32_t)out_size > OPUS_MAX_FRAME_BYTES)
+                                     ? (uint32_t)out_size
+                                     : OPUS_MAX_FRAME_BYTES;
+    s_bridge.opus_buf = heap_caps_malloc(s_bridge.opus_out_capacity,
                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_bridge.decoded16k = heap_caps_malloc(OPUS_SAMPLES * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_bridge.mono48k_back = heap_caps_malloc(HW_SAMPLES * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -191,15 +203,21 @@ esp_err_t app_audio_bridge_loopback_once(void) {
     }
     const int64_t t0 = esp_timer_get_time();
 
-    /* 1) Microphone: 48 kHz / 16-bit / stereo, one 60 ms block. */
+    /* 1) Microphone: 48 kHz / 16-bit / stereo, one 60 ms block.
+     *
+     * esp_codec_dev_read() returns ESP_CODEC_DEV_OK (0) on success, not a byte
+     * count -- the I2S data layer reports the count through its own out
+     * parameter and discards it. Comparing the result with IO_CHUNK_BYTES made
+     * every successful read look like "read 0 bytes", which is why this whole
+     * path reported failure while the microphone was working. */
     int ret = esp_codec_dev_read(s_bridge.mic, s_bridge.hw_in, IO_CHUNK_BYTES);
-    if (ret != IO_CHUNK_BYTES) {
+    if (ret != ESP_CODEC_DEV_OK) {
         /* The loopback runs at ~200 Hz. Logging every failed read flooded the
          * 8 KiB ESP-Iris pre-crash ring within a second and hid the transport
          * evidence, so report one failure in every ~5 s instead. */
         if ((s_bridge.read_failures % 83u) == 0u) {
-            ESP_LOGE(TAG, "codec read returned %d (expected %d), n=%lu", ret,
-                     IO_CHUNK_BYTES, (unsigned long)s_bridge.read_failures);
+            ESP_LOGE(TAG, "codec read failed: %d, n=%lu", ret,
+                     (unsigned long)s_bridge.read_failures);
         }
         ++s_bridge.read_failures;
         return ESP_FAIL;
@@ -228,7 +246,7 @@ esp_err_t app_audio_bridge_loopback_once(void) {
     };
     esp_audio_enc_out_frame_t out_frame = {
         .buffer = s_bridge.opus_buf,
-        .len = 512,
+        .len = s_bridge.opus_out_capacity,
         .encoded_bytes = 0,
         .pts = 0,
     };
@@ -277,10 +295,11 @@ esp_err_t app_audio_bridge_loopback_once(void) {
         return ESP_FAIL;
     }
 
-    /* 7) Speaker: write the same 60 ms block. */
+    /* 7) Speaker: write the same 60 ms block. Same return convention as the
+     * read path: ESP_CODEC_DEV_OK on success. */
     ret = esp_codec_dev_write(s_bridge.spk, s_bridge.stereo_out,
                               back_samples * HW_CHANNELS * (HW_BITS / 8));
-    if (ret < 0) {
+    if (ret != ESP_CODEC_DEV_OK) {
         ESP_LOGE(TAG, "codec write failed: %d", ret);
         return ESP_FAIL;
     }
