@@ -19,3 +19,6 @@ dependencies:
   # P4 wss transport: esp_http_client has no WebSocket support in IDF 6.2;
   # xiaozhi v2.6.0 uses a transport abstraction backed by this client.
   espressif/esp_websocket_client: "^1.8.0"
+  # MQTT transport. esp-mqtt is no longer bundled with IDF 6.2; the registry
+  # package is "espressif/mqtt" while the component name stays "mqtt".
+  espressif/mqtt: "==1.0.0"

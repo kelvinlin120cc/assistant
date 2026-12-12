@@ -102,6 +102,14 @@ esp_err_t app_xiaozhi_init(const app_xiaozhi_config_t *config) {
         s_ctx.ws_mutex = NULL;
         return ESP_ERR_NO_MEM;
     }
+    s_ctx.mqtt_events = xEventGroupCreate();
+    if (!s_ctx.mqtt_events) {
+        vEventGroupDelete(s_ctx.hello_events);
+        s_ctx.hello_events = NULL;
+        vSemaphoreDelete(s_ctx.ws_mutex);
+        s_ctx.ws_mutex = NULL;
+        return ESP_ERR_NO_MEM;
+    }
 
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {

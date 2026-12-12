@@ -34,6 +34,8 @@ typedef enum {
     APP_XZ_EVT_WS_TEXT,          /**< server JSON text; data = raw text. */
     APP_XZ_EVT_WS_AUDIO,         /**< server binary Opus frame; data/len via audio accessor. */
     APP_XZ_EVT_WS_DISCONNECTED,
+    APP_XZ_EVT_MQTT_CONNECTED,   /**< Broker connection up and subscription sent. */
+    APP_XZ_EVT_MQTT_DISCONNECTED,
 } app_xiaozhi_event_t;
 
 typedef void (*app_xiaozhi_cb_t)(app_xiaozhi_event_t event,
@@ -46,12 +48,26 @@ typedef struct {
     void *event_ctx;
 } app_xiaozhi_config_t;
 
+/** MQTT transport configuration from the OTA response.
+ *
+ *  This deployment answers the OTA query with both an mqtt object and a wss
+ *  URL, but the wss endpoint closes every session right after the upgrade, so
+ *  the mqtt credentials are the usable transport. */
+typedef struct {
+    char endpoint[96];       /**< Broker host, no scheme or port. */
+    char client_id[160];     /**< GID group prefix + MAC + Client-Id. */
+    char username[128];
+    char password[176];
+    char publish_topic[64];  /**< Device -> server topic (e.g. device-server). */
+} app_xiaozhi_mqtt_t;
+
 /** Parsed OTA configuration snapshot (public subset needed by step one). */
 typedef struct {
     char activation_code[8];     /**< Six digits + NUL, empty when already bound. */
     char websocket_url[256];
     char websocket_token[256];
     char challenge[128];         /**< v2 activation challenge; empty for v1. */
+    app_xiaozhi_mqtt_t mqtt;
     bool has_mqtt_object;        /**< True = official contract prefers MQTT over WS. */
     bool has_activation;
 } app_xiaozhi_ota_t;
@@ -104,6 +120,26 @@ bool app_xiaozhi_ws_is_connected(void);
 
 /** Close the wss channel and release the client. Idempotent. */
 void app_xiaozhi_ws_close(void);
+
+/** Connect the MQTT transport from the OTA configuration.
+ *
+ *  Builds mqtts://<endpoint>:8883 with the IDF CA bundle, connects with the
+ *  OTA credentials, subscribes to @c devices/p2p/<mac> (the OTA
+ *  @c subscribe_topic is the literal string "null") and publishes a hello on
+ *  the OTA publish topic. Blocking up to 10 s; call from a task.
+ *
+ *  Server payloads arrive as APP_XZ_EVT_WS_TEXT: the event name is historical,
+ *  the payload is whatever the transport delivered. */
+esp_err_t app_xiaozhi_mqtt_connect(const app_xiaozhi_ota_t *ota);
+
+/** Publish a JSON control message on the OTA publish topic. */
+int app_xiaozhi_mqtt_send_text(const char *text);
+
+/** True while the broker connection is up. */
+bool app_xiaozhi_mqtt_is_connected(void);
+
+/** Stop and destroy the MQTT client. Idempotent. */
+void app_xiaozhi_mqtt_close(void);
 
 #ifdef __cplusplus
 }

@@ -12,8 +12,9 @@
 
 static const char *TAG = "xiaozhi_ws";
 
-/** Build the device hello JSON per v2.6.0 websocket_protocol.cc GetHelloMessage(). */
-static char *build_hello(void) {
+/** Build the device hello JSON per v2.6.0 websocket_protocol.cc GetHelloMessage().
+ *  Shared with the MQTT transport, which carries the same hello payload. */
+char *xiaozhi_build_hello(void) {
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         return NULL;
@@ -69,7 +70,7 @@ static bool is_valid_server_hello(const char *data, int len) {
  *  connected" (observed: the send failed ~640 ms before the socket was up).
  *  Sending here also re-handshakes after an automatic reconnect. */
 static void send_hello(void) {
-    char *hello = build_hello();
+    char *hello = xiaozhi_build_hello();
     if (hello == NULL) {
         return;
     }

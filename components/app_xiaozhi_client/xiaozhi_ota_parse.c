@@ -56,7 +56,20 @@ esp_err_t app_xiaozhi_parse_ota(const char *json, app_xiaozhi_ota_t *out_ota,
 
     // Contract: presence of an mqtt object (even an empty one) means the
     // official flow prefers MQTT over WebSocket.
-    out_ota->has_mqtt_object = cJSON_IsObject(cJSON_GetObjectItem(root, "mqtt"));
+    cJSON *mqtt = cJSON_GetObjectItem(root, "mqtt");
+    out_ota->has_mqtt_object = cJSON_IsObject(mqtt);
+    if (out_ota->has_mqtt_object) {
+        copy_str(cJSON_GetObjectItem(mqtt, "endpoint"), out_ota->mqtt.endpoint,
+                 sizeof(out_ota->mqtt.endpoint));
+        copy_str(cJSON_GetObjectItem(mqtt, "client_id"), out_ota->mqtt.client_id,
+                 sizeof(out_ota->mqtt.client_id));
+        copy_str(cJSON_GetObjectItem(mqtt, "username"), out_ota->mqtt.username,
+                 sizeof(out_ota->mqtt.username));
+        copy_str(cJSON_GetObjectItem(mqtt, "password"), out_ota->mqtt.password,
+                 sizeof(out_ota->mqtt.password));
+        copy_str(cJSON_GetObjectItem(mqtt, "publish_topic"),
+                 out_ota->mqtt.publish_topic, sizeof(out_ota->mqtt.publish_topic));
+    }
 
     cJSON *ws = cJSON_GetObjectItem(root, "websocket");
     cJSON *ws_url = cJSON_IsObject(ws) ? cJSON_GetObjectItem(ws, "url") : NULL;

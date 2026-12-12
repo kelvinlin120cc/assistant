@@ -425,11 +425,11 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
     switch (event) {
         case APP_XZ_EVT_OTA_OK:
             /* The server only sends an activation object for a device it does
-             * not know yet. Clear the placeholder so the code line is either a
-             * real six-digit code (ACTIVATION_CODE follows) or empty -- never
-             * a misleading "------". */
+             * not know yet. Restore the dashes so the code line reads as
+             * "no code to enter" -- an empty string renders the font's
+             * fallback glyph as a lone question mark. */
             if (application.status_ui != NULL) {
-                app_status_ui_set_code(application.status_ui, "");
+                app_status_ui_set_code(application.status_ui, "------");
             }
             break;
         case APP_XZ_EVT_ACTIVATION_CODE:
@@ -449,7 +449,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             if (application.status_ui) {
                 // The code has been redeemed; leaving six digits on screen
                 // invites a second, rejected entry.
-                app_status_ui_set_code(application.status_ui, "");
+                app_status_ui_set_code(application.status_ui, "------");
             }
             set_state(APP_AS_WIFI_READY, "Bound");
             ESP_LOGI(TAG, "device bound to the account");
@@ -459,6 +459,14 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
              * this is informational only. It must not touch the status line:
              * the binding instruction or the websocket stage owns that. */
             ESP_LOGI(TAG, "server offered MQTT as well; staying on websocket");
+            break;
+        case APP_XZ_EVT_MQTT_CONNECTED:
+            /* Broker session up and the p2p topic subscribed; the cloud side is
+             * reachable, which is the S1 acceptance point. */
+            set_state(APP_AS_ONLINE_IDLE, "Broker connected");
+            break;
+        case APP_XZ_EVT_MQTT_DISCONNECTED:
+            set_status("MQTT reconnecting");
             break;
         case APP_XZ_EVT_WS_TEXT: {
             /* Stage S1: prove the server's text reaches the screen. The full
@@ -676,16 +684,20 @@ static void assistant_task(void *arg) {
         }
     }
 
-    /* P4: WebSocket hello handshake (skipped if OTA prefers MQTT). The status
-     * is left to the event handler: it gates the transport message while a
-     * binding instruction is still on screen. */
-    set_state(APP_AS_WIFI_READY, "Connecting WebSocket");
-    esp_err_t ws_err = app_xiaozhi_ws_connect(&ota);
-    if (ws_err == ESP_ERR_NOT_SUPPORTED) {
-        ESP_LOGW(TAG, "MQTT path selected by server; WS handshake skipped this step");
-    } else if (ws_err != ESP_OK) {
-        ESP_LOGE(TAG, "wss handshake failed: %s", esp_err_to_name(ws_err));
-        set_state(APP_AS_ERROR, "WebSocket failed");
+    /* P4: transport. The OTA response offers mqtt credentials and a wss URL,
+     * but this deployment's wss endpoint completes the upgrade and then closes
+     * every session (status 1005, reproduced from the device and from an
+     * independent PC client). The mqtt credentials are accepted, so they are
+     * the transport actually used; the websocket path stays as the fallback
+     * for deployments that only answer over wss. */
+    set_state(APP_AS_WIFI_READY, "Connecting transport");
+    const bool use_mqtt = ota.has_mqtt_object && ota.mqtt.endpoint[0] != '\0';
+    esp_err_t tx_err = use_mqtt ? app_xiaozhi_mqtt_connect(&ota)
+                                : app_xiaozhi_ws_connect(&ota);
+    if (tx_err != ESP_OK) {
+        ESP_LOGE(TAG, "%s connect failed: %s", use_mqtt ? "mqtt" : "wss",
+                 esp_err_to_name(tx_err));
+        set_state(APP_AS_ERROR, use_mqtt ? "MQTT failed" : "WebSocket failed");
     }
 
     /* P5: local audio loopback regardless of cloud result (validates the chain). */
