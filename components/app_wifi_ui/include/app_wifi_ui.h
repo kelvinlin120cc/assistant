@@ -36,6 +36,9 @@ typedef enum {
     APP_WIFI_UI_EVENT_PASSWORD_SUBMIT,
     /** The user asked to rescan (list page refresh affordance). */
     APP_WIFI_UI_EVENT_RESCAN,
+    /** BACK was pressed on the list page: leave the picker. Pressing BACK on
+     *  the password page is handled inside the picker and reports nothing. */
+    APP_WIFI_UI_EVENT_BACK,
 } app_wifi_ui_event_t;
 
 /** Event payload. Pointers are valid only for the duration of the callback. */
@@ -85,6 +88,16 @@ typedef struct {
 esp_err_t app_wifi_ui_create(esp_gsp_handle_t ui,
                              const app_wifi_ui_config_t *config,
                              app_wifi_ui_handle_t *out);
+
+/** Apply one GSP application event to the picker.
+ *
+ *  A GSP instance has a single application callback and the status page owns
+ *  its own control, so the composition root registers the callback once and
+ *  forwards every event here. SCENE_CHANGED drives the deferred list bind;
+ *  CALL events drive row taps and the keypad's OK. Returns ESP_ERR_INVALID_ARG
+ *  for a NULL handle or event; unhandled events return ESP_OK. */
+esp_err_t app_wifi_ui_handle_gsp_event(app_wifi_ui_handle_t h,
+                                       const esp_gsp_event_t *event);
 
 /** Replace the visible AP list. Safe from any task.
  *

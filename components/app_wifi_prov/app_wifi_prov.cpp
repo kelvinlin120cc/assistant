@@ -112,6 +112,34 @@ extern "C" bool app_wifi_prov_is_connected(void) {
     return WifiManager::GetInstance().IsConnected();
 }
 
+extern "C" esp_err_t app_wifi_prov_start_config_ap(void) {
+    auto &wifi = WifiManager::GetInstance();
+    if (!wifi.IsInitialized()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (wifi.IsConfigMode()) {
+        return ESP_OK;
+    }
+    // Non-blocking; the library stops the station first, so the connection
+    // drops by design when the user asks to change networks.
+    ESP_LOGI(TAG, "Re-entering provisioning: starting config AP");
+    wifi.StartConfigAp();
+    return ESP_OK;
+}
+
+extern "C" esp_err_t app_wifi_prov_get_connected_ssid(char *out, size_t out_len) {
+    if (out == nullptr || out_len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    out[0] = '\0';
+    const std::string ssid = WifiManager::GetInstance().GetSsid();
+    if (ssid.empty()) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    snprintf(out, out_len, "%s", ssid.c_str());
+    return ESP_OK;
+}
+
 extern "C" esp_err_t app_wifi_prov_get_mac(char *out, size_t out_len) {
     if (out == nullptr || out_len == 0) {
         return ESP_ERR_INVALID_ARG;

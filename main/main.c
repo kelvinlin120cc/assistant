@@ -17,6 +17,7 @@
 #include "app_xiaozhi_client.h"
 #include "esp_iris.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "iris_ota_support.h"
 #include "iris_screen_mirror.h"
 #include "mbedtls/platform_util.h"
@@ -43,12 +44,17 @@ static struct {
 } application;
 
 #define WIFI_WAIT_TIMEOUT_MS 120000
-#define ACTIVATE_POLL_MAX 10
-#define ACTIVATE_POLL_DELAY_MS 3000
-
-/** How often the on-device picker re-reads the AP scan while it is showing.
- *  The config AP rescans every 10 s, so polling faster only burns CPU. */
-#define AP_REFRESH_PERIOD_MS 5000
+/* Activation polling: the user has to read a six-digit code off the screen and
+ * type it at xiaozhi.me, so a 30 s window was far too short. 120 polls of 5 s
+ * keeps listening for ten minutes while the code stays visible. */
+#define ACTIVATE_POLL_MAX 120
+#define ACTIVATE_POLL_DELAY_MS 5000
+/** Loopback iterations between failure logs: 5 ms per frame, so ~5 s. */
+#define APP_LOOPBACK_LOG_EVERY 1000U
+/** Picker housekeeping period. Short so a CHANGE WIFI tap is serviced quickly;
+ *  the AP snapshot itself is refreshed every APP_AP_REFRESH_TICKS of these. */
+#define APP_PICKER_TICK_MS 500
+#define APP_AP_REFRESH_TICKS 10
 
 /** One on-device connect attempt, handed from the render task to a worker and
  *  then back to the assistant task through s_connect_queue. The queue owns one
@@ -66,10 +72,25 @@ static volatile bool s_connect_in_flight;
  *  automatic return to the picker: a network that worked and then dropped
  *  should not yank the assistant off the screen. */
 static bool s_ever_connected;
-/** Set by the render-task ready callback, consumed by a normal task. Picker
- *  setters must not run from a GSP callback: the same burst from the render
- *  task wedged the board once already (see app_wifi_ui.c's tap_queue note). */
+/** Set by the ready callback, consumed by a normal task. Picker setters must
+ *  not run from a GSP callback: the same burst from the render task wedged the
+ *  board once already (see app_wifi_ui.c's tap_queue note). */
 static volatile bool s_portal_hint_pending;
+/** True while a six-digit activation code is on screen and the account binding
+ *  has not completed. Gates the transport status so it cannot overwrite the
+ *  binding instruction -- the OTA response carries both an activation object
+ *  and mqtt credentials, and the transport event is emitted last. */
+static volatile bool s_awaiting_binding;
+/** Set by the status page's CHANGE WIFI tap (render task), consumed by
+ *  wifi_picker_task. Both the API call and the page switch are only safe off
+ *  the render task. */
+static volatile bool s_change_wifi_pending;
+/** True once the user asked to change networks on a running device, so the
+ *  connect result knows to reboot into a clean bring-up. */
+static bool s_reprovisioning;
+/** Set by the picker's BACK control (render task), consumed by
+ *  wifi_picker_task. */
+static volatile bool s_picker_back_pending;
 
 static void set_status(const char *s) {
     if (application.status_ui) {
@@ -78,7 +99,56 @@ static void set_status(const char *s) {
     ESP_LOGI(TAG, "STATUS: %s", s);
 }
 
+/** Connectivity line. Separate from set_status() so a later stage (OTA,
+ *  WebSocket) cannot overwrite it and make a working Wi-Fi look like a
+ *  provisioning failure. */
+static void set_wifi(const char *s) {
+    if (application.status_ui) {
+        app_status_ui_set_wifi(application.status_ui, s);
+    }
+    ESP_LOGI(TAG, "WIFI: %s", s);
+}
+
 static void on_wifi_ui_event(const app_wifi_ui_event_data_t *event, void *ctx);
+static void show_wifi_scene(void);
+static void cancel_network_change(void);
+
+/** Status-page action: reopen provisioning on a running device.
+ *
+ *  esp-wifi-connect stops the station when the config AP starts, so the
+ *  connection drops by design. The picker then has a live scan (it reports
+ *  nothing while the config AP is down). After the user picks a network the
+ *  connect result triggers a restart so the whole bring-up sequence reruns. */
+static void request_change_network(void) {
+    ESP_LOGI(TAG, "CHANGE WIFI requested from the status page");
+    s_reprovisioning = true;
+    const esp_err_t err = app_wifi_prov_start_config_ap();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "config AP unavailable: %s", esp_err_to_name(err));
+        set_status("Change network failed");
+        return;
+    }
+    set_wifi("Wi-Fi off - choose a network");
+    set_status("Selecting network");
+    show_wifi_scene();
+}
+
+/** The single GSP application callback.
+ *
+ *  A GSP instance exposes one application event callback, and both scenes need
+ *  it: the status page's CHANGE WIFI control and the picker's taps/keypad. This
+ *  runs on the render task, so actions are recorded as flags that a normal
+ *  task applies. */
+static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
+                        void *ctx) {
+    (void)ui;
+    (void)ctx;
+    if (app_status_ui_is_change_wifi_event(event)) {
+        s_change_wifi_pending = true;
+        return;
+    }
+    app_wifi_ui_handle_gsp_event(application.wifi_ui, event);
+}
 
 /* --- Wi-Fi picker --------------------------------------------------------- */
 
@@ -104,7 +174,7 @@ static void update_portal_hint(void) {
         return;
     }
     char hint[80];
-    snprintf(hint, sizeof(hint), "Or join %s and open 192.168.4.1", ssid);
+    snprintf(hint, sizeof(hint), "Or join %s at 192.168.4.1", ssid);
     app_wifi_ui_set_portal_hint(application.wifi_ui, hint);
 }
 
@@ -175,13 +245,25 @@ static void refresh_ap_list(void) {
 
 static void wifi_picker_task(void *arg) {
     (void)arg;
+    uint32_t ticks = 0;
     for (;;) {
+        if (s_change_wifi_pending) {
+            s_change_wifi_pending = false;
+            request_change_network();
+        }
+        if (s_picker_back_pending) {
+            s_picker_back_pending = false;
+            cancel_network_change();
+        }
         if (s_portal_hint_pending) {
             s_portal_hint_pending = false;
             update_portal_hint();
         }
-        refresh_ap_list();
-        vTaskDelay(pdMS_TO_TICKS(AP_REFRESH_PERIOD_MS));
+        if ((ticks % APP_AP_REFRESH_TICKS) == 0 && application.wifi_picker_active) {
+            refresh_ap_list();
+        }
+        ++ticks;
+        vTaskDelay(pdMS_TO_TICKS(APP_PICKER_TICK_MS));
     }
 }
 
@@ -243,9 +325,39 @@ static void on_wifi_ui_event(const app_wifi_ui_event_data_t *event, void *ctx) {
         case APP_WIFI_UI_EVENT_RESCAN:
             refresh_ap_list();
             break;
+        case APP_WIFI_UI_EVENT_BACK:
+            /* Runs on the render task: record it, wifi_picker_task applies. */
+            s_picker_back_pending = true;
+            break;
         default:
             break;
     }
+}
+
+/** BACK from the picker: leave it and put the device back the way it was.
+ *
+ *  Opening provisioning stops the station, so a plain "go back" would leave the
+ *  device offline. Restore the saved network when there is one; on a first-time
+ *  device keep the portal up and let the status page say how to re-enter. */
+static void cancel_network_change(void) {
+    const bool was_changing = s_reprovisioning;
+    ESP_LOGI(TAG, "picker BACK pressed (changing=%d)", (int)was_changing);
+    s_reprovisioning = false;
+    show_status_scene();
+
+    if (app_wifi_prov_is_connected()) {
+        return;   // nothing was interrupted
+    }
+    if (was_changing || s_ever_connected) {
+        set_status("Restoring Wi-Fi");
+        if (app_wifi_prov_start() != ESP_OK) {
+            ESP_LOGW(TAG, "could not restore the station");
+        }
+        return;
+    }
+    // First-time provisioning: no saved network to restore. The portal stays
+    // up and CHANGE WIFI on this page is the way back into the picker.
+    set_status("Provisioning - pick a network here");
 }
 
 /** Drain connect results. Runs on the assistant task, never on the render
@@ -261,6 +373,15 @@ static void poll_connect_results(void) {
     s_connect_in_flight = false;
     if (done.result == ESP_OK) {
         ESP_LOGI(TAG, "Credentials accepted; starting station");
+        if (s_reprovisioning) {
+            /* A new network was chosen on a running device. Reboot so the whole
+             * bring-up (Wi-Fi wait, OTA, activation) reruns cleanly instead of
+             * continuing with the task state of the previous network. */
+            set_status("Network changed - restarting");
+            ESP_LOGI(TAG, "network changed on a running device; restarting");
+            vTaskDelay(pdMS_TO_TICKS(800));
+            esp_restart();
+        }
         // ConnectToWifi() leaves the station disconnected by design; this is
         // what actually makes the connection persist across reboots.
         app_wifi_prov_start();
@@ -282,6 +403,15 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                              const char *data, size_t len, void *ctx) {
     (void)ctx;
     switch (event) {
+        case APP_XZ_EVT_OTA_OK:
+            /* The server only sends an activation object for a device it does
+             * not know yet. Clear the placeholder so the code line is either a
+             * real six-digit code (ACTIVATION_CODE follows) or empty -- never
+             * a misleading "------". */
+            if (application.status_ui != NULL) {
+                app_status_ui_set_code(application.status_ui, "");
+            }
+            break;
         case APP_XZ_EVT_ACTIVATION_CODE:
             if (data && len == 6) {
                 char code[7];
@@ -289,15 +419,30 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                 if (application.status_ui) {
                     app_status_ui_set_code(application.status_ui, code);
                 }
+                s_awaiting_binding = true;
                 set_status("Waiting for binding");
                 ESP_LOGI(TAG, "ACTIVATION CODE: %s", code);
             }
             break;
         case APP_XZ_EVT_BOUND:
+            s_awaiting_binding = false;
+            if (application.status_ui) {
+                // The code has been redeemed; leaving six digits on screen
+                // invites a second, rejected entry.
+                app_status_ui_set_code(application.status_ui, "");
+            }
             set_status("Bound");
+            ESP_LOGI(TAG, "device bound to the account");
             break;
         case APP_XZ_EVT_TRANSPORT_MQTT:
-            set_status("MQTT path (WS skipped)");
+            /* The OTA response carries both an activation object and mqtt
+             * credentials for an unbound device, and this event is emitted
+             * last -- setting the status unconditionally would erase the
+             * "Waiting for binding" instruction while the code is still on
+             * screen. */
+            if (!s_awaiting_binding) {
+                set_status("Bound - MQTT transport");
+            }
             break;
         case APP_XZ_EVT_WS_CONNECTED:
             set_status("WebSocket connected");
@@ -305,9 +450,18 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
         case APP_XZ_EVT_WS_HELLO_TIMEOUT:
             set_status("Hello timeout");
             break;
-        case APP_XZ_EVT_OTA_FAIL:
-            set_status("OTA failed");
+        case APP_XZ_EVT_OTA_FAIL: {
+            /* Show which layer failed: a DNS/TLS/socket error and a rejecting
+             * server need different fixes, and this is the only place a user
+             * (or a serial log) can see the difference. */
+            char line[40];
+            const int keep = (data != NULL && len > 0)
+                                 ? (int)(len > 28 ? 28 : len) : 6;
+            snprintf(line, sizeof(line), "OTA: %.*s", keep,
+                     (data != NULL && len > 0) ? data : "failed");
+            set_status(line);
             break;
+        }
         default:
             break;
     }
@@ -320,18 +474,35 @@ static void on_wifi_event(app_wifi_prov_event_t event, const char *data, void *c
         case APP_WIFI_PROV_CONFIG_ENTER:
             // No saved network: the device is its own AP. Offer the on-device
             // picker, and keep the phone portal as the documented fallback.
+            set_wifi("Wi-Fi off - choose a network");
             set_status("Provisioning - pick a network here");
             show_wifi_scene();
             break;
         case APP_WIFI_PROV_CONNECTING:
+            set_wifi("Wi-Fi connecting");
             set_status("Connecting to Wi-Fi");
             break;
-        case APP_WIFI_PROV_CONNECTED:
+        case APP_WIFI_PROV_CONNECTED: {
             s_ever_connected = true;
-            set_status("Wi-Fi connected");
+            // Connectivity lives on its own line so later stages cannot erase
+            // it; the status line belongs to the assistant sequence.
+            char ssid[33];
+            if (app_wifi_prov_get_connected_ssid(ssid, sizeof(ssid)) == ESP_OK) {
+                char line[48];
+                snprintf(line, sizeof(line), "Wi-Fi %s", ssid);
+                set_wifi(line);
+            } else {
+                set_wifi("Wi-Fi connected");
+            }
+            /* Close out the transient "Connecting to Wi-Fi" stage line. Without
+             * this a restored connection leaves the status line stuck on the
+             * in-progress wording, because nothing else owns it once the
+             * assistant sequence has finished. */
+            set_status("Connected");
             break;
+        }
         case APP_WIFI_PROV_DISCONNECTED:
-            set_status("Wi-Fi disconnected");
+            set_wifi("Wi-Fi disconnected");
             // Saved credentials can stop being valid (router replaced, password
             // changed). Without this the device would sit on the status page
             // forever with no way to enter another network: the picker is the
@@ -347,11 +518,21 @@ static void on_wifi_event(app_wifi_prov_event_t event, const char *data, void *c
 
 static void audio_loopback_task(void *arg) {
     (void)arg;
-    set_status("Audio loopback running");
+    // Deliberately does NOT overwrite the status line: the OTA/activation/WS
+    // stage is what the user needs to read, and this task starts after them.
+    ESP_LOGI(TAG, "audio loopback started");
+    uint32_t failures = 0;
     for (;;) {
         esp_err_t err = app_audio_bridge_loopback_once();
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "loopback frame failed: %s", esp_err_to_name(err));
+            /* The loop runs at ~200 Hz. Logging every failure flooded the
+             * 8 KiB ESP-Iris pre-crash ring -- the activation/WS evidence was
+             * gone within seconds -- so report one in every ~5 s instead. */
+            if ((failures % APP_LOOPBACK_LOG_EVERY) == 0) {
+                ESP_LOGW(TAG, "loopback frame failed: %s (n=%lu)",
+                         esp_err_to_name(err), (unsigned long)failures);
+            }
+            ++failures;
         }
         vTaskDelay(pdMS_TO_TICKS(5));
     }
@@ -423,27 +604,43 @@ static void assistant_task(void *arg) {
     }
 
     if (ota.has_activation) {
-        for (int i = 0; i < ACTIVATE_POLL_MAX; ++i) {
+        bool bound = false;
+        for (int i = 0; i < ACTIVATE_POLL_MAX && !bound; ++i) {
             vTaskDelay(pdMS_TO_TICKS(ACTIVATE_POLL_DELAY_MS));
+            /* 202 pending -> NOT_FINISHED, keep polling. 200 -> bound, emitted
+             * as APP_XZ_EVT_BOUND. Re-query OTA only once the binding landed:
+             * a second TLS handshake per poll exhausted the socket pool
+             * (ESP_ERR_HTTP_CONNECT after ~a minute of polling). */
             if (app_xiaozhi_activate_once() != ESP_OK) {
                 continue;
             }
-            /* 202 pending -> poll again; 200 bound emits APP_XZ_EVT_BOUND.
-             * Re-query OTA after each poll to refresh connection settings. */
-            app_xiaozhi_ota_query(&ota);
-            if (!ota.has_activation) {
-                break;
+            bound = true;
+            if (app_xiaozhi_ota_query(&ota) != ESP_OK || ota.has_activation) {
+                ESP_LOGW(TAG, "OTA re-query after binding did not clear activation");
             }
+        }
+        if (!bound) {
+            /* Keep the code on screen: it is only shown here, and the user may
+             * still be typing it at xiaozhi.me. A reboot re-queries the server
+             * (the code is stable per device until it is redeemed). */
+            ESP_LOGW(TAG, "activation still pending after %d s; code kept on screen",
+                     (ACTIVATE_POLL_MAX * ACTIVATE_POLL_DELAY_MS) / 1000);
+            set_status("Waiting for binding");
+            vTaskDelete(NULL);
+            return;
         }
     }
 
-    /* P4: WebSocket hello handshake (skipped if OTA prefers MQTT). */
+    /* P4: WebSocket hello handshake (skipped if OTA prefers MQTT). The status
+     * is left to the event handler: it gates the transport message while a
+     * binding instruction is still on screen. */
     set_status("Connecting WebSocket");
     esp_err_t ws_err = app_xiaozhi_ws_connect(&ota);
     if (ws_err == ESP_ERR_NOT_SUPPORTED) {
         ESP_LOGW(TAG, "MQTT path selected by server; WS handshake skipped this step");
     } else if (ws_err != ESP_OK) {
         ESP_LOGE(TAG, "wss handshake failed: %s", esp_err_to_name(ws_err));
+        set_status("WebSocket failed");
     }
 
     /* P5: local audio loopback regardless of cloud result (validates the chain). */
@@ -475,6 +672,11 @@ void app_main(void) {
     ESP_ERROR_CHECK(iris_screen_mirror_attach(application.ui));
     app_status_ui_create(application.ui, &application.status_ui);
     set_status("Booting");
+    set_wifi("Wi-Fi starting");
+    /* One application callback per GSP instance: this dispatcher routes the
+     * status page's CHANGE WIFI control and the picker's taps. Register before
+     * any scene switch so the picker's deferred bind is never missed. */
+    ESP_ERROR_CHECK(esp_gsp_on_event(application.ui, on_ui_event, NULL));
 
     // Single-slot queue: one connect attempt is in flight at a time.
     s_connect_queue = xQueueCreate(1, sizeof(wifi_connect_result_t));

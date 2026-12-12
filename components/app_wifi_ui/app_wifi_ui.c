@@ -51,6 +51,10 @@ static const char *TAG = "app_wifi_ui";
  *  reported itself current while the panel kept the previous frame and no
  *  further log line ever appeared. */
 #define APP_WIFI_UI_APPLY_CHROME UINT32_MAX
+/** tap_queue sentinel: the BACK control was pressed on the password page, so
+ *  return to the list page. Applied on tap_task because the page swap issues
+ *  setters that the render task must service itself. */
+#define APP_WIFI_UI_BACK_TO_LIST (UINT32_MAX - 1U)
 
 struct app_wifi_ui {
     esp_gsp_handle_t gsp;
@@ -306,6 +310,10 @@ static void tap_task(void *arg) {
             apply_initial_chrome(h);
             continue;
         }
+        if (row == APP_WIFI_UI_BACK_TO_LIST) {
+            app_wifi_ui_show_list(h);
+            continue;
+        }
         select_ap(h, row);
     }
 }
@@ -372,34 +380,54 @@ static void on_pointer_sample(esp_gsp_handle_t gsp, int32_t x, int32_t y,
     (void)xQueueSend(h->tap_queue, &row, 0);
 }
 
-static void on_gsp_event(esp_gsp_handle_t gsp, const esp_gsp_event_t *event,
-                         void *user_ctx) {
-    app_wifi_ui_handle_t h = (app_wifi_ui_handle_t)user_ctx;
+/** Applies one GSP event. Called from the single application callback that the
+ *  composition root registers, so this component no longer owns it: the status
+ *  page has its own tappable control and a GSP instance has only one callback. */
+esp_err_t app_wifi_ui_handle_gsp_event(app_wifi_ui_handle_t h,
+                                       const esp_gsp_event_t *event) {
     if (h == NULL || event == NULL) {
-        return;
+        return ESP_ERR_INVALID_ARG;
     }
-    (void)gsp;
 
     if (event->type == ESP_GSP_EVENT_SCENE_CHANGED) {
         // navigation settled: this is the only point where the scene's
         // directory is guaranteed current, so the deferred bind goes here.
         if (event->scene_id != h->wifi_scene_id) {
-            return;
+            return ESP_OK;
         }
         const esp_err_t err = bind_picker(h);
         if (h->on_ready != NULL) {
             h->on_ready(err, h->ready_ctx);
         }
-        return;
+        return ESP_OK;
     }
 
     if (event->type != ESP_GSP_EVENT_CALL || !h->bound) {
-        return;
+        return ESP_OK;
+    }
+
+    if (gsp_wifi_select_event_is_on_back(event)) {
+        /* BACK is root-level, so it is reachable from both pages: on the
+         * password page it is a step back to the list, on the list page it
+         * asks the application to leave the picker. */
+        if (h->page == APP_WIFI_UI_PAGE_PASSWORD) {
+            const uint32_t back = APP_WIFI_UI_BACK_TO_LIST;
+            (void)xQueueSend(h->tap_queue, &back, 0);
+            return ESP_OK;
+        }
+        app_wifi_ui_event_data_t data = {
+            .type = APP_WIFI_UI_EVENT_BACK,
+            .ssid = NULL,
+            .password = NULL,
+            .needs_password = false,
+        };
+        dispatch(h, &data);
+        return ESP_OK;
     }
 
     if (gsp_wifi_select_event_is_on_ap_click(event)) {
         select_ap(h, event->item);
-        return;
+        return ESP_OK;
     }
 
     if (gsp_wifi_select_event_is_kb_key(event)) {
@@ -409,12 +437,12 @@ static void on_gsp_event(esp_gsp_handle_t gsp, const esp_gsp_event_t *event,
         if (esp_gsp_keyboard_text_size(h->gsp, &len) != ESP_GSP_OK ||
                 len == 0 || len > sizeof(h->password)) {
             ESP_LOGW(TAG, "keyboard text unavailable (len=%u)", (unsigned)len);
-            return;
+            return ESP_OK;
         }
         if (esp_gsp_keyboard_text(h->gsp, h->password,
                                   sizeof(h->password)) != ESP_GSP_OK) {
             ESP_LOGW(TAG, "keyboard text read failed");
-            return;
+            return ESP_OK;
         }
 
         app_wifi_ui_event_data_t data = {
@@ -425,6 +453,7 @@ static void on_gsp_event(esp_gsp_handle_t gsp, const esp_gsp_event_t *event,
         };
         dispatch(h, &data);
     }
+    return ESP_OK;
 }
 
 esp_err_t app_wifi_ui_create(esp_gsp_handle_t ui,
@@ -463,17 +492,14 @@ esp_err_t app_wifi_ui_create(esp_gsp_handle_t ui,
     // the SCENES order declared in its CMakeLists. app_wifi_ui owns scene 1.
     h->wifi_scene_id = (uint16_t)APP_WIFI_UI_SCENE_ID;
 
-    esp_err_t err = esp_gsp_on_event(ui, on_gsp_event, h);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_gsp_on_event failed: %s", esp_err_to_name(err));
-        vQueueDelete(h->tap_queue);
-        free(h);
-        return err;
-    }
+    /* The application event callback is NOT registered here: a GSP instance has
+     * one callback and the status page has its own control, so the composition
+     * root registers a dispatcher and forwards events to
+     * app_wifi_ui_handle_gsp_event(). */
 
     /* The fallback needs the picker handle, so the observer must be registered
      * with `h` -- passing NULL silently disabled every row tap. */
-    err = esp_gsp_set_pointer_observer(ui, on_pointer_sample, h);
+    esp_err_t err = esp_gsp_set_pointer_observer(ui, on_pointer_sample, h);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "pointer observer attach failed: %s", esp_err_to_name(err));
     }
@@ -492,7 +518,8 @@ esp_err_t app_wifi_ui_create(esp_gsp_handle_t ui,
     // is asynchronous, so binding now would resolve the template against the
     // outgoing scene and return ESP_GSP_LIST_NONE (observed as
     // "list binding exhausted (quota)" immediately after Provisioning).
-    // The bind runs from on_gsp_event() on ESP_GSP_EVENT_SCENE_CHANGED.
+    // The bind runs from app_wifi_ui_handle_gsp_event() on
+    // ESP_GSP_EVENT_SCENE_CHANGED.
     *out = h;
     ESP_LOGI(TAG, "picker created; waiting for scene %u to bind",
              (unsigned)h->wifi_scene_id);

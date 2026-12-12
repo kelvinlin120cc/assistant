@@ -50,8 +50,13 @@ static esp_err_t load_or_create_client_id(char out[37]) {
 
     size_t len = sizeof(s_ctx.client_id);
     err = nvs_get_str(handle, NVS_KEY_CLIENT_ID, out, &len);
-    if (err == ESP_OK && len == 36 && out[8] == '-' && out[13] == '-' &&
-        out[18] == '-' && out[23] == '-' && out[36] == '\0') {
+    /* nvs_get_str reports the stored length INCLUDING the NUL terminator on
+     * this IDF version, so requiring exactly 36 rejected every stored value and
+     * regenerated the UUID on each boot ("Created persistent Client-Id" per
+     * boot, visible in the log). Accept both conventions and verify the shape
+     * from the string itself instead of the reported length. */
+    if (err == ESP_OK && (len == 36 || len == 37) && strlen(out) == 36 &&
+            out[8] == '-' && out[13] == '-' && out[18] == '-' && out[23] == '-') {
         nvs_close(handle);
         ESP_LOGI(TAG, "Loaded persistent Client-Id: %s", out);
         return ESP_OK;

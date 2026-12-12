@@ -58,6 +58,20 @@ esp_err_t app_wifi_prov_start(void);
 /** True once the station has a valid IP. */
 bool app_wifi_prov_is_connected(void);
 
+/** Re-enter provisioning on a running device: starts the config AP (and its
+ *  APSTA scan) again. The library stops the station when it does this, so the
+ *  caller must expect the connection to drop.
+ *
+ *  Needed because app_wifi_prov_get_ap_list() reports nothing while the config
+ *  AP is down, which leaves the on-device picker empty. Non-blocking; returns
+ *  ESP_OK when the config AP is (now) active. */
+esp_err_t app_wifi_prov_start_config_ap(void);
+
+/** SSID of the network the station targets, or empty when none is saved.
+ *  This is the configured target, not proof of a live association; use
+ *  app_wifi_prov_is_connected() for that. */
+esp_err_t app_wifi_prov_get_connected_ssid(char *out, size_t out_len);
+
 /** Hardware MAC in "aa:bb:cc:dd:ee:ff" form; copies at most out_len-1 bytes. */
 esp_err_t app_wifi_prov_get_mac(char *out, size_t out_len);
 

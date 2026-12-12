@@ -49,6 +49,19 @@ esp_err_t app_status_ui_set_status(app_status_ui_handle_t h, const char *text) {
                ? ESP_OK : ESP_FAIL;
 }
 
+esp_err_t app_status_ui_set_wifi(app_status_ui_handle_t h, const char *text) {
+    if (!h || !text) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return gsp_assistant_status_wifi_label_set_text(h->ui, text) == ESP_GSP_OK
+               ? ESP_OK : ESP_FAIL;
+}
+
+bool app_status_ui_is_change_wifi_event(const esp_gsp_event_t *event) {
+    return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
+           gsp_assistant_status_event_is_on_change_wifi(event);
+}
+
 esp_err_t app_status_ui_set_code(app_status_ui_handle_t h, const char *six_digits) {
     if (!h || !six_digits) {
         return ESP_ERR_INVALID_ARG;

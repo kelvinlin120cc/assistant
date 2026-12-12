@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <stdbool.h>
+
 #include "esp_err.h"
 #include "esp_gsp.h"
 
@@ -21,8 +23,22 @@ esp_err_t app_status_ui_create(esp_gsp_handle_t ui, app_status_ui_handle_t *out)
 /** Set the status line, e.g. "Provisioning", "Waiting for binding". */
 esp_err_t app_status_ui_set_status(app_status_ui_handle_t h, const char *text);
 
+/** Set the dedicated Wi-Fi line, e.g. "Wi-Fi HiWiFi", "Wi-Fi off".
+ *
+ *  Kept separate from the status line so a later stage (OTA, WebSocket) cannot
+ *  overwrite the connectivity information and make the user think provisioning
+ *  failed. */
+esp_err_t app_status_ui_set_wifi(app_status_ui_handle_t h, const char *text);
+
 /** Set the six-digit code; pass "" to clear. Must be called on the UI loop. */
 esp_err_t app_status_ui_set_code(app_status_ui_handle_t h, const char *six_digits);
+
+/** True when @p event is the status page's CHANGE WIFI tap.
+ *
+ *  A GSP instance has one application event callback, so the composition root
+ *  registers it once and routes: this predicate claims the button, everything
+ *  else goes to the Wi-Fi picker. */
+bool app_status_ui_is_change_wifi_event(const esp_gsp_event_t *event);
 
 void app_status_ui_destroy(app_status_ui_handle_t *h);
 

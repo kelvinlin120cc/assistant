@@ -6,7 +6,7 @@
   "font": "fonts/DejaVuSans.ttf",
   "default_font_size": 20,
   "swipe": false,
-  "font_charset": " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+  "font_charset": "← !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
   "objects": [
     {
       "type": "container",
@@ -25,10 +25,10 @@
       "name": "title",
       "x": 40,
       "y": 36,
-      "w": 400,
+      "w": 300,
       "h": 44,
       "text": "SELECT NETWORK",
-      "font_size": 30,
+      "font_size": 26,
       "font": "fonts/DejaVuSans-Bold.ttf",
       "fg_color": "#101010"
     },
@@ -135,8 +135,8 @@
       "y": 396,
       "w": 400,
       "h": 56,
-      "text": "Or join the XIAOZHI hotspot and open 192.168.4.1",
-      "font_size": 17,
+      "text": "Portal: 192.168.4.1",
+      "font_size": 16,
       "fg_color": "#70706C",
       "text_align": "center",
       "bind": "portal_hint",
@@ -160,10 +160,10 @@
       "name": "pw_title",
       "x": 40,
       "y": 36,
-      "w": 400,
+      "w": 300,
       "h": 44,
       "text": "PASSWORD",
-      "font_size": 30,
+      "font_size": 26,
       "font": "fonts/DejaVuSans-Bold.ttf",
       "fg_color": "#101010"
     },
@@ -240,6 +240,31 @@
       "text_align": "center",
       "bind": "pw_error",
       "bind_target": "text"
+    },
+    {
+      "type": "button",
+      "parent": -1,
+      "name": "back",
+      "x": 352,
+      "y": 32,
+      "w": 88,
+      "h": 44,
+      "text": "← BACK",
+      "font_size": 18,
+      "fg_color": "#3A3A36",
+      "bg_color": "#E8E8E2",
+      "radius": 10,
+      "border_color": "#CBCBC6",
+      "border_width": 1,
+      "text_align": "center",
+      "callback": "on_back",
+      "events": [
+        {
+          "event": "click",
+          "action": "call",
+          "target_name": "on_back"
+        }
+      ]
     }
   ]
 }
