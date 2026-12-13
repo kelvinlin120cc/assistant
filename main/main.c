@@ -810,7 +810,7 @@ static void assistant_task(void *arg) {
     /* Codec probe runs before Wi-Fi so a crash cannot be blamed on the network
      * and the next boot can report which configuration killed it. */
     set_status("Probing codec");
-    (void)app_audio_bridge_probe_matrix();
+    (void)app_audio_bridge_probe_libopus();
 #endif
 
     /* P2: wait for station connectivity (user may need to provision first).

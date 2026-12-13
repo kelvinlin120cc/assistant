@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include <stddef.h>
@@ -64,6 +64,11 @@ esp_err_t app_audio_bridge_selftest_encode(void);
  *
  *  Needs no microphone, transport or task plumbing. */
 esp_err_t app_audio_bridge_probe_matrix(void);
+
+/** Encode synthetic frames through the libopus entry points exported by the
+ *  codec library, bypassing the wrapper that faults on this target. Records its
+ *  own cursor in NVS under a separate generation. */
+esp_err_t app_audio_bridge_probe_libopus(void);
 
 /** Copy the latest latency/throughput stats (thread-safe snapshot). */
 esp_err_t app_audio_bridge_get_stats(app_audio_bridge_stats_t *out);

@@ -538,6 +538,109 @@ esp_err_t app_audio_bridge_probe_matrix(void) {
     return ESP_OK;
 }
 
+/* --- Direct libopus access -------------------------------------------------
+ *
+ * esp_audio_codec ships the Opus implementation as a prebuilt library and only
+ * declares its wrapper API, but the raw libopus entry points are exported
+ * symbols (verified with nm on libesp_audio_codec.a: opus_encoder_create,
+ * opus_encode, opus_encoder_ctl, opus_encoder_destroy). The wrapper faults on
+ * this target, so its layer is bypassed and the stable libopus ABI is declared
+ * here instead. No header ships with the component. */
+typedef struct OpusEncoder OpusEncoder;
+
+#define XZ_OPUS_APPLICATION_VOIP  2048
+#define XZ_OPUS_SET_BITRATE       4002
+#define XZ_OPUS_SET_COMPLEXITY    4010
+#define XZ_OPUS_SET_VBR           4006
+
+extern OpusEncoder *opus_encoder_create(int32_t fs, int channels, int application,
+                                        int *error);
+extern int32_t opus_encode(OpusEncoder *st, const int16_t *pcm, int frame_size,
+                           uint8_t *data, int32_t max_data_bytes);
+extern int opus_encoder_ctl(OpusEncoder *st, int request, ...);
+extern void opus_encoder_destroy(OpusEncoder *st);
+
+/** Encode frames through libopus directly with synthetic PCM.
+ *
+ *  Same idea as the wrapper probe: no microphone, no transport, no tasks. */
+esp_err_t app_audio_bridge_probe_libopus(void) {
+    static const struct {
+        uint32_t rate;
+        uint16_t frame_ms;
+        const char *label;
+    } cfgs[] = {
+        {16000, 20, "libopus 16k/20"},
+        {16000, 60, "libopus 16k/60"},
+        {24000, 60, "libopus 24k/60"},
+    };
+    const int total = (int)(sizeof(cfgs) / sizeof(cfgs[0]));
+    int start = 0;
+    nvs_handle_t reader;
+    if (nvs_open("assist_dbg", NVS_READWRITE, &reader) == ESP_OK) {
+        int32_t generation = 0;
+        int32_t saved = 0;
+        const bool fresh = nvs_get_i32(reader, "probe_gen", &generation) != ESP_OK || generation != 2;
+        if (fresh) {
+            (void)nvs_set_i32(reader, "probe_gen", 2);
+            (void)nvs_set_i32(reader, "probe_idx", 0);
+            (void)nvs_commit(reader);
+        } else if (nvs_get_i32(reader, "probe_idx", &saved) == ESP_OK && saved >= 0 && saved < total) {
+            start = (int)saved;
+        }
+        nvs_close(reader);
+    }
+    ESP_LOGI(TAG, "libopus probe from index %d of %d", start, total);
+
+    for (int i = start; i < total; ++i) {
+        const uint32_t rate = cfgs[i].rate;
+        const uint32_t ms = cfgs[i].frame_ms;
+        nvs_handle_t cursor;
+        if (nvs_open("assist_dbg", NVS_READWRITE, &cursor) == ESP_OK) {
+            (void)nvs_set_i32(cursor, "probe_idx", i + 1);
+            (void)nvs_commit(cursor);
+            nvs_close(cursor);
+        }
+        probe_mark(cfgs[i].label);
+
+        const uint32_t samples = rate * ms / 1000U;
+        ESP_LOGI(TAG, "probe %s: create (samples=%u)", cfgs[i].label, (unsigned)samples);
+        int error = 0;
+        OpusEncoder *enc = opus_encoder_create((int32_t)rate, 1, XZ_OPUS_APPLICATION_VOIP, &error);
+        if (enc == NULL || error != 0) {
+            ESP_LOGW(TAG, "probe %s: create failed (err=%d)", cfgs[i].label, error);
+            continue;
+        }
+        (void)opus_encoder_ctl(enc, XZ_OPUS_SET_BITRATE, (int32_t)24000);
+        (void)opus_encoder_ctl(enc, XZ_OPUS_SET_COMPLEXITY, 3);
+        (void)opus_encoder_ctl(enc, XZ_OPUS_SET_VBR, 1);
+        ESP_LOGI(TAG, "probe %s: created", cfgs[i].label);
+
+        const size_t pcm_bytes = (size_t)samples * sizeof(int16_t);
+        int16_t *pcm = heap_caps_malloc(pcm_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        uint8_t *out = heap_caps_malloc(OPUS_MAX_PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (pcm != NULL && out != NULL) {
+            for (uint32_t s = 0; s < samples; ++s) {
+                const int32_t phase = (int32_t)(s % 40);
+                pcm[s] = (int16_t)((phase < 20 ? phase : 40 - phase) * 100 - 2000);
+            }
+            for (int frame = 0; frame < 3; ++frame) {
+                const int32_t bytes = opus_encode(enc, pcm, (int)samples, out,
+                                                  OPUS_MAX_PACKET_BYTES);
+                ESP_LOGI(TAG, "probe %s: frame %d -> %d bytes", cfgs[i].label, frame,
+                         (int)bytes);
+            }
+        } else {
+            ESP_LOGW(TAG, "probe %s: buffer allocation failed", cfgs[i].label);
+        }
+        heap_caps_free(pcm);
+        heap_caps_free(out);
+        opus_encoder_destroy(enc);
+    }
+    probe_mark("libopus done");
+    ESP_LOGI(TAG, "libopus probe finished");
+    return ESP_OK;
+}
+
 esp_err_t app_audio_bridge_loopback_once(void) {    if (!s_bridge.initialized) {
         return ESP_ERR_INVALID_STATE;
     }
