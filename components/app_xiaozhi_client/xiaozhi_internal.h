@@ -26,6 +26,13 @@ typedef struct {
     esp_mqtt_client_handle_t mqtt;
     EventGroupHandle_t mqtt_events;   // Bit0 = broker connection established.
     char mqtt_publish_topic[64];      // Device -> server topic from the OTA config.
+    /** Server-assigned audio session id; every control message carries it. */
+    char session_id[40];
+    /** True while waiting for the server hello that describes the UDP channel. */
+    volatile bool awaiting_hello;
+    /** Sample rate the server chose for the audio channel (it may differ from
+     *  the rate the hello requested). Zero until the channel is open. */
+    uint32_t server_sample_rate;
 } xiaozhi_ctx_t;
 
 #define XIAOZHI_HELLO_BIT (1 << 0)
@@ -46,6 +53,23 @@ char *xiaozhi_build_hello(void);
 /** MQTT event handler installed on the client. */
 void xiaozhi_mqtt_event_handler(void *handler_arg, esp_event_base_t base,
                                 int32_t event_id, void *event_data);
+
+/* --- Encrypted UDP audio channel (xiaozhi_udp.c) --- */
+
+/** Open the audio channel from the server hello parameters. @p key and
+ *  @p nonce are the decoded 16-byte values; @p sample_rate is the server's. */
+esp_err_t xiaozhi_udp_open(const char *host, int port, const uint8_t *key,
+                           const uint8_t *nonce, uint32_t sample_rate);
+
+/** Encrypt and send one Opus frame. Returns the frame size or -1. */
+int xiaozhi_udp_send_audio(const uint8_t *opus, size_t len);
+
+bool xiaozhi_udp_is_open(void);
+
+/** Sample rate the channel runs at, 0 when closed. */
+uint32_t xiaozhi_udp_sample_rate(void);
+
+void xiaozhi_udp_close(void);
 
 #ifdef __cplusplus
 }

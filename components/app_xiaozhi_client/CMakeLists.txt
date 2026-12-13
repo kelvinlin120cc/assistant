@@ -1,5 +1,5 @@
-idf_component_register(SRCS "xiaozhi_core.c" "xiaozhi_ota.c" "xiaozhi_ota_parse.c" "xiaozhi_ws.c" "xiaozhi_mqtt.c"
+idf_component_register(SRCS "xiaozhi_core.c" "xiaozhi_ota.c" "xiaozhi_ota_parse.c" "xiaozhi_ws.c" "xiaozhi_mqtt.c" "xiaozhi_udp.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     REQUIRES esp_http_client esp_websocket_client mqtt cjson esp_system nvs_flash log esp_timer
-    PRIV_REQUIRES mbedtls)
+    PRIV_REQUIRES mbedtls lwip)

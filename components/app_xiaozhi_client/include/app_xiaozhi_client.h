@@ -36,6 +36,8 @@ typedef enum {
     APP_XZ_EVT_WS_DISCONNECTED,
     APP_XZ_EVT_MQTT_CONNECTED,   /**< Broker connection up and subscription sent. */
     APP_XZ_EVT_MQTT_DISCONNECTED,
+    APP_XZ_EVT_CHANNEL_OPEN,     /**< UDP audio channel ready; server params known. */
+    APP_XZ_EVT_CHANNEL_CLOSED,   /**< Audio channel closed (server goodbye or local). */
 } app_xiaozhi_event_t;
 
 typedef void (*app_xiaozhi_cb_t)(app_xiaozhi_event_t event,
@@ -140,6 +142,21 @@ bool app_xiaozhi_mqtt_is_connected(void);
 
 /** Stop and destroy the MQTT client. Idempotent. */
 void app_xiaozhi_mqtt_close(void);
+
+/** Send one Opus frame on the audio channel. Returns the frame size or -1. */
+int app_xiaozhi_audio_send(const uint8_t *opus, size_t len);
+
+/** Sample rate the audio channel negotiated (0 when closed). */
+uint32_t app_xiaozhi_audio_sample_rate(void);
+
+/** True while the audio channel is open. */
+bool app_xiaozhi_audio_is_open(void);
+
+/** Ask the server to start listening (needs an open channel and session id). */
+esp_err_t app_xiaozhi_audio_listen_start(void);
+
+/** Tell the server the utterance ended. */
+esp_err_t app_xiaozhi_audio_listen_stop(void);
 
 #ifdef __cplusplus
 }

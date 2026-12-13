@@ -29,7 +29,7 @@ static const char *TAG = "app_audio_bridge";
 #define HW_CHANNELS   BSP_AUDIO_DEFAULT_CHANNELS       /* 2 */
 
 /* Opus uplink format: 16 kHz / mono / 60 ms (v2.6.0 audio_params). */
-#define OPUS_RATE     16000
+#define OPUS_RATE_DEFAULT 16000U
 #define OPUS_CHANNELS 1
 /** Maximum size of one Opus packet (RFC 6716); the encoder refuses a smaller
  *  output buffer than the frame needs. */
@@ -59,6 +59,9 @@ typedef struct {
     /** Counts microphone read failures so the loopback can report them
      *  periodically instead of on every 5 ms iteration. */
     uint32_t read_failures;
+    /** Opus sample rate for this session; the server may choose one other
+     *  than the requested default. */
+    uint32_t opus_rate;
 
     uint8_t *hw_in;        /* IO_CHUNK_BYTES */
     uint8_t *mono48k;      /* HW_SAMPLES * 2 */
@@ -82,16 +85,19 @@ static esp_err_t codec_ret(int ret, const char *op) {
     return ESP_FAIL;
 }
 
-esp_err_t app_audio_bridge_init(void) {
+esp_err_t app_audio_bridge_init(uint32_t opus_rate) {
     if (s_bridge.initialized) {
         return ESP_OK;
     }
     memset(&s_bridge, 0, sizeof(s_bridge));
-    if (!app_audio_geometry_for(&s_fmt, HW_RATE, HW_BITS, HW_CHANNELS, OPUS_RATE,
+    /* Set the rate AFTER the reset: assigning it before memset() cleared it and
+     * the geometry check saw opus=0. */
+    s_bridge.opus_rate = (opus_rate == 0) ? OPUS_RATE_DEFAULT : opus_rate;
+    if (!app_audio_geometry_for(&s_fmt, HW_RATE, HW_BITS, HW_CHANNELS, s_bridge.opus_rate,
                                 FRAME_MS)) {
         ESP_LOGE(TAG, "unsupported audio geometry: hw=%u/%ubit/%uch opus=%u/%ums",
                  (unsigned)HW_RATE, (unsigned)HW_BITS, (unsigned)HW_CHANNELS,
-                 (unsigned)OPUS_RATE, (unsigned)FRAME_MS);
+                 (unsigned)s_bridge.opus_rate, (unsigned)FRAME_MS);
         return ESP_ERR_INVALID_ARG;
     }
     s_bridge.stats_lock = xSemaphoreCreateMutex();
@@ -131,12 +137,12 @@ esp_err_t app_audio_bridge_init(void) {
     }
 
     esp_ae_rate_cvt_cfg_t down = {
-        .src_rate = HW_RATE, .dest_rate = OPUS_RATE,
+        .src_rate = HW_RATE, .dest_rate = s_bridge.opus_rate,
         .channel = 1, .bits_per_sample = 16, .complexity = 1,
         .perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED,
     };
     esp_ae_rate_cvt_cfg_t up = {
-        .src_rate = OPUS_RATE, .dest_rate = HW_RATE,
+        .src_rate = s_bridge.opus_rate, .dest_rate = HW_RATE,
         .channel = 1, .bits_per_sample = 16, .complexity = 1,
         .perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED,
     };
@@ -146,7 +152,7 @@ esp_err_t app_audio_bridge_init(void) {
     }
 
     esp_opus_enc_config_t enc_cfg = ESP_OPUS_ENC_CONFIG_DEFAULT();
-    enc_cfg.sample_rate = ESP_AUDIO_SAMPLE_RATE_16K;
+    enc_cfg.sample_rate = (int)s_bridge.opus_rate;
     enc_cfg.channel = ESP_AUDIO_MONO;
     enc_cfg.bits_per_sample = ESP_AUDIO_BIT16;
     enc_cfg.frame_duration = ESP_OPUS_ENC_FRAME_DURATION_60_MS;
@@ -157,7 +163,7 @@ esp_err_t app_audio_bridge_init(void) {
     }
 
     esp_opus_dec_cfg_t dec_cfg = ESP_OPUS_DEC_CONFIG_DEFAULT();
-    dec_cfg.sample_rate = ESP_AUDIO_SAMPLE_RATE_16K;
+    dec_cfg.sample_rate = (int)s_bridge.opus_rate;
     dec_cfg.channel = ESP_AUDIO_MONO;
     dec_cfg.frame_duration = ESP_OPUS_DEC_FRAME_DURATION_60_MS;
     if (esp_opus_dec_open(&dec_cfg, sizeof(dec_cfg), &s_bridge.opus_dec) != ESP_AUDIO_ERR_OK) {
@@ -193,13 +199,18 @@ esp_err_t app_audio_bridge_init(void) {
 
     s_bridge.initialized = true;
     ESP_LOGI(TAG, "loopback ready: HW=%d/%dbit/%dch -> opus %d/mono/%dms",
-             HW_RATE, HW_BITS, HW_CHANNELS, OPUS_RATE, FRAME_MS);
+             HW_RATE, HW_BITS, HW_CHANNELS, (int)s_bridge.opus_rate, FRAME_MS);
     return ESP_OK;
 }
 
-esp_err_t app_audio_bridge_loopback_once(void) {
+/** One capture path: microphone -> mono -> Opus. The encoded frame is left in
+ *  s_bridge.opus_buf and its size is returned through @p out_len. */
+esp_err_t app_audio_bridge_capture_opus(uint8_t *out, size_t capacity, size_t *out_len) {
     if (!s_bridge.initialized) {
         return ESP_ERR_INVALID_STATE;
+    }
+    if (out == NULL || out_len == NULL || capacity == 0) {
+        return ESP_ERR_INVALID_ARG;
     }
     const int64_t t0 = esp_timer_get_time();
 
@@ -212,9 +223,6 @@ esp_err_t app_audio_bridge_loopback_once(void) {
      * path reported failure while the microphone was working. */
     int ret = esp_codec_dev_read(s_bridge.mic, s_bridge.hw_in, IO_CHUNK_BYTES);
     if (ret != ESP_CODEC_DEV_OK) {
-        /* The loopback runs at ~200 Hz. Logging every failed read flooded the
-         * 8 KiB ESP-Iris pre-crash ring within a second and hid the transport
-         * evidence, so report one failure in every ~5 s instead. */
         if ((s_bridge.read_failures % 83u) == 0u) {
             ESP_LOGE(TAG, "codec read failed: %d, n=%lu", ret,
                      (unsigned long)s_bridge.read_failures);
@@ -230,16 +238,16 @@ esp_err_t app_audio_bridge_loopback_once(void) {
         return ESP_FAIL;
     }
 
-    /* 3) 48 kHz -> 16 kHz mono. in/out counts are per-channel samples. */
+    /* 3) Hardware rate -> Opus rate, mono. Per-channel sample counts. */
     uint32_t out_samples = OPUS_SAMPLES;
     ret = esp_ae_rate_cvt_process(s_bridge.rate_down, s_bridge.mono48k, HW_SAMPLES,
                                   s_bridge.mono16k, &out_samples);
     if (ret != ESP_AE_ERR_OK || out_samples == 0) {
-        ESP_LOGE(TAG, "rate_cvt 48k->16k failed: %d out=%u", ret, (unsigned)out_samples);
+        ESP_LOGE(TAG, "rate_cvt hw->opus failed: %d out=%u", ret, (unsigned)out_samples);
         return ESP_FAIL;
     }
 
-    /* 4) Opus encode: 60 ms / 16 kHz / mono (960 samples = 1920 bytes). */
+    /* 4) Opus encode. */
     esp_audio_enc_in_frame_t in_frame = {
         .buffer = s_bridge.mono16k,
         .len = (uint32_t)(out_samples * 2),
@@ -251,16 +259,42 @@ esp_err_t app_audio_bridge_loopback_once(void) {
         .pts = 0,
     };
     ret = esp_opus_enc_process(s_bridge.opus_enc, &in_frame, &out_frame);
-    if (ret != ESP_AUDIO_ERR_OK) {
+    if (ret != ESP_AUDIO_ERR_OK || out_frame.encoded_bytes == 0) {
         ESP_LOGE(TAG, "opus encode failed: %d", ret);
         return ESP_FAIL;
     }
-    const int64_t t1 = esp_timer_get_time();
 
-    /* 5) Opus decode back to 16 kHz mono PCM. */
+    const size_t produced = out_frame.encoded_bytes;
+    if (produced > capacity) {
+        ESP_LOGE(TAG, "capture output buffer too small (%u > %u)", (unsigned)produced,
+                 (unsigned)capacity);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    memcpy(out, s_bridge.opus_buf, produced);
+    *out_len = produced;
+
+    xSemaphoreTake(s_bridge.stats_lock, portMAX_DELAY);
+    s_bridge.stats.frames_encoded++;
+    s_bridge.stats.opus_bytes_total += produced;
+    xSemaphoreGive(s_bridge.stats_lock);
+    ESP_LOGD(TAG, "capture %u bytes in %lldus", (unsigned)produced,
+             (long long)(esp_timer_get_time() - t0));
+    return ESP_OK;
+}
+
+/** Downlink path: Opus -> mono -> hardware rate -> stereo -> speaker. */
+esp_err_t app_audio_bridge_play_opus(const uint8_t *data, size_t len) {
+    if (!s_bridge.initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (data == NULL || len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const int64_t t0 = esp_timer_get_time();
+
     esp_audio_dec_in_raw_t raw = {
-        .buffer = s_bridge.opus_buf,
-        .len = out_frame.encoded_bytes,
+        .buffer = (uint8_t *)data,
+        .len = (uint32_t)len,
         .consumed = 0,
         .frame_recover = ESP_AUDIO_DEC_RECOVERY_NONE,
     };
@@ -272,58 +306,54 @@ esp_err_t app_audio_bridge_loopback_once(void) {
     };
     esp_audio_dec_info_t dec_info;
     memset(&dec_info, 0, sizeof(dec_info));
-    ret = esp_opus_dec_decode(s_bridge.opus_dec, &raw, &dec_frame, &dec_info);
+    int ret = esp_opus_dec_decode(s_bridge.opus_dec, &raw, &dec_frame, &dec_info);
     if (ret != ESP_AUDIO_ERR_OK || dec_frame.decoded_size == 0) {
         ESP_LOGE(TAG, "opus decode failed: %d decoded=%u", ret,
                  (unsigned)dec_frame.decoded_size);
         return ESP_FAIL;
     }
-    const int64_t t2 = esp_timer_get_time();
 
-    /* 6) 16 kHz -> 48 kHz mono, then mono -> stereo. */
     uint32_t back_samples = HW_SAMPLES;
     ret = esp_ae_rate_cvt_process(s_bridge.rate_up, s_bridge.decoded16k, OPUS_SAMPLES,
                                   s_bridge.mono48k_back, &back_samples);
     if (ret != ESP_AE_ERR_OK || back_samples == 0) {
-        ESP_LOGE(TAG, "rate_cvt 16k->48k failed: %d out=%u", ret, (unsigned)back_samples);
+        ESP_LOGE(TAG, "rate_cvt opus->hw failed: %d out=%u", ret, (unsigned)back_samples);
         return ESP_FAIL;
     }
-    ret = esp_ae_ch_cvt_process(s_bridge.ch_1to2, back_samples,
-                                s_bridge.mono48k_back, s_bridge.stereo_out);
+    ret = esp_ae_ch_cvt_process(s_bridge.ch_1to2, back_samples, s_bridge.mono48k_back,
+                                s_bridge.stereo_out);
     if (ret != ESP_AE_ERR_OK) {
         ESP_LOGE(TAG, "ch_cvt 1->2 failed: %d", ret);
         return ESP_FAIL;
     }
-
-    /* 7) Speaker: write the same 60 ms block. Same return convention as the
-     * read path: ESP_CODEC_DEV_OK on success. */
     ret = esp_codec_dev_write(s_bridge.spk, s_bridge.stereo_out,
                               back_samples * HW_CHANNELS * (HW_BITS / 8));
     if (ret != ESP_CODEC_DEV_OK) {
         ESP_LOGE(TAG, "codec write failed: %d", ret);
         return ESP_FAIL;
     }
-    const int64_t t3 = esp_timer_get_time();
 
-    const int32_t latency_ms = (int32_t)((t3 - t0) / 1000);
     xSemaphoreTake(s_bridge.stats_lock, portMAX_DELAY);
-    s_bridge.stats.frames_encoded++;
     s_bridge.stats.frames_decoded++;
-    s_bridge.stats.opus_bytes_total += out_frame.encoded_bytes;
-    s_bridge.stats.latency_ms_last = latency_ms;
-    if (latency_ms > s_bridge.stats.latency_ms_max) {
-        s_bridge.stats.latency_ms_max = latency_ms;
+    s_bridge.stats.latency_ms_last = (int32_t)((esp_timer_get_time() - t0) / 1000);
+    if (s_bridge.stats.latency_ms_last > s_bridge.stats.latency_ms_max) {
+        s_bridge.stats.latency_ms_max = s_bridge.stats.latency_ms_last;
     }
     xSemaphoreGive(s_bridge.stats_lock);
-
-    if (s_bridge.stats.frames_encoded % 20 == 1) {
-        ESP_LOGI(TAG,
-                 "loopback frame=%u opus_bytes=%u enc_us=%lld dec_us=%lld total_ms=%d max_ms=%d",
-                 (unsigned)s_bridge.stats.frames_encoded, (unsigned)out_frame.encoded_bytes,
-                 (long long)(t1 - t0), (long long)(t2 - t1), latency_ms,
-                 (int)s_bridge.stats.latency_ms_max);
-    }
     return ESP_OK;
+}
+
+esp_err_t app_audio_bridge_loopback_once(void) {
+    if (!s_bridge.initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    size_t len = 0;
+    const esp_err_t err = app_audio_bridge_capture_opus(
+        s_bridge.opus_buf, s_bridge.opus_out_capacity, &len);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return app_audio_bridge_play_opus(s_bridge.opus_buf, len);
 }
 
 esp_err_t app_audio_bridge_get_stats(app_audio_bridge_stats_t *out) {

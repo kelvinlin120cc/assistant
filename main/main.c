@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +17,7 @@
 #include "app_wifi_ui.h"
 #include "app_xiaozhi_client.h"
 #include "esp_iris.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "iris_ota_support.h"
@@ -52,6 +53,14 @@ static struct {
 #define ACTIVATE_POLL_DELAY_MS 5000
 /** Loopback iterations between failure logs: 5 ms per frame, so ~5 s. */
 #define APP_LOOPBACK_LOG_EVERY 1000U
+/** Largest Opus frame the transport carries (RFC 6716). */
+#define APP_AUDIO_FRAME_MAX 1275
+/** Frames in the first uplink utterance: 33 x 60 ms is about two seconds. */
+#define APP_UPLINK_FRAMES 33
+/** Audio tasks must sit BELOW the GSP render task (priority 4): at priority 5
+ *  they preempted it, the TE present queue could not be serviced and the panel
+ *  reported "spi transmit (queue) color failed". */
+#define APP_AUDIO_TASK_PRIO 3
 /** Picker housekeeping period. Short so a CHANGE WIFI tap is serviced quickly;
  *  the AP snapshot itself is refreshed every APP_AP_REFRESH_TICKS of these. */
 #define APP_PICKER_TICK_MS 500
@@ -95,6 +104,17 @@ static volatile bool s_picker_back_pending;
 /** Downlink audio frames received on the websocket; evidence for the playback
  *  stage before any decoder exists. */
 static volatile uint32_t s_audio_frames_rx;
+
+/** One audio frame on its way between the network and the codec. Sized for the
+ *  RFC 6716 maximum so a queued frame can never be truncated. */
+typedef struct {
+    uint16_t len;
+    uint8_t data[APP_AUDIO_FRAME_MAX];
+} audio_frame_t;
+
+static QueueHandle_t s_play_queue;
+static void audio_playback_task(void *arg);
+static void audio_uplink_task(void *arg);
 
 /** UI sink for the shared assistant state. This is the only place the status
  *  label is written, so every task's transition lands on the screen whether it
@@ -479,11 +499,44 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             set_status(line);
             break;
         }
-        case APP_XZ_EVT_WS_AUDIO:
-            /* Groundwork for the playback stage: count what arrives so the
-             * downlink can be verified before any decoder exists. 60 ms frames
-             * mean ~16 per second; report roughly once per second. */
+        case APP_XZ_EVT_CHANNEL_OPEN: {
+            /* The server chose the audio rate; the codec must follow it rather
+             * than the 16 kHz the hello requested. */
+            const uint32_t rate = app_xiaozhi_audio_sample_rate();
+            set_state(APP_AS_ONLINE_IDLE, "Channel ready");
+            if (app_audio_bridge_init(rate) != ESP_OK) {
+                set_state(APP_AS_ERROR, "Audio init failed");
+                break;
+            }
+            if (s_play_queue != NULL) {
+                xTaskCreate(audio_playback_task, "audio_play", 6144, NULL, APP_AUDIO_TASK_PRIO, NULL);
+                xTaskCreate(audio_uplink_task, "audio_up", 6144, NULL, APP_AUDIO_TASK_PRIO, NULL);
+            }
+            break;
+        }
+        case APP_XZ_EVT_CHANNEL_CLOSED:
+            set_status("Channel closed");
+            break;
+        case APP_XZ_EVT_WS_AUDIO: {
+            /* Decrypted Opus frame from the transport: hand it to the playback
+             * task instead of decoding inside the receive callback. */
             ++s_audio_frames_rx;
+            if (s_play_queue != NULL && data != NULL && len > 0 &&
+                    len <= APP_AUDIO_FRAME_MAX) {
+                /* Frames live in PSRAM and the queue carries pointers: a queue
+                 * of inline frames costs ~8 KiB of internal RAM, which starved
+                 * the display DMA path (ESP_ERR_NO_MEM from the SPI panel IO). */
+                audio_frame_t *frame = heap_caps_malloc(sizeof(audio_frame_t),
+                                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (frame != NULL) {
+                    frame->len = (uint16_t)len;
+                    memcpy(frame->data, data, len);
+                    if (xQueueSend(s_play_queue, &frame, 0) != pdTRUE) {
+                        ESP_LOGW(TAG, "playback queue full; dropping frame");
+                        heap_caps_free(frame);
+                    }
+                }
+            }
             if ((s_audio_frames_rx % 16u) == 1u) {
                 char line[32];
                 snprintf(line, sizeof(line), "RX audio %lu frames",
@@ -491,6 +544,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                 set_status(line);
             }
             break;
+        }
         case APP_XZ_EVT_WS_CONNECTED:
             set_state(APP_AS_ONLINE_IDLE, "WebSocket connected");
             break;
@@ -569,26 +623,65 @@ static void on_wifi_event(app_wifi_prov_event_t event, const char *data, void *c
     }
 }
 
-static void audio_loopback_task(void *arg) {
+/** Downlink: decode and play frames the transport delivered.
+ *
+ *  Runs here rather than in the transport callback because playing blocks for
+ *  about one frame; doing that inside the UDP receive task would delay the next
+ *  datagram. */
+static void audio_playback_task(void *arg) {
     (void)arg;
-    // Deliberately does NOT overwrite the status line: the OTA/activation/WS
-    // stage is what the user needs to read, and this task starts after them.
-    ESP_LOGI(TAG, "audio loopback started");
-    uint32_t failures = 0;
     for (;;) {
-        esp_err_t err = app_audio_bridge_loopback_once();
-        if (err != ESP_OK) {
-            /* The loop runs at ~200 Hz. Logging every failure flooded the
-             * 8 KiB ESP-Iris pre-crash ring -- the activation/WS evidence was
-             * gone within seconds -- so report one in every ~5 s instead. */
-            if ((failures % APP_LOOPBACK_LOG_EVERY) == 0) {
-                ESP_LOGW(TAG, "loopback frame failed: %s (n=%lu)",
-                         esp_err_to_name(err), (unsigned long)failures);
-            }
-            ++failures;
+        audio_frame_t *frame = NULL;
+        if (xQueueReceive(s_play_queue, &frame, portMAX_DELAY) != pdTRUE || frame == NULL) {
+            continue;
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        if (app_assistant_state_get() != APP_AS_SPEAKING) {
+            set_state(APP_AS_SPEAKING, "Speaking");
+        }
+        const esp_err_t err = app_audio_bridge_play_opus(frame->data, frame->len);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "playback failed: %s", esp_err_to_name(err));
+        }
+        heap_caps_free(frame);
     }
+}
+
+/** Uplink: open one listening turn, stream the microphone, close the turn.
+ *
+ *  A single utterance for the first end-to-end check; turn-taking (VAD or a
+ *  push-to-talk input) comes later. */
+static void audio_uplink_task(void *arg) {
+    (void)arg;
+    if (app_xiaozhi_audio_listen_start() != ESP_OK) {
+        set_state(APP_AS_ERROR, "Listen start failed");
+        vTaskDelete(NULL);
+        return;
+    }
+    set_state(APP_AS_LISTENING, "Listening...");
+
+    uint8_t *frame = heap_caps_malloc(APP_AUDIO_FRAME_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (frame == NULL) {
+        set_state(APP_AS_ERROR, "Audio buffer failed");
+        vTaskDelete(NULL);
+        return;
+    }
+    int sent = 0;
+    for (int i = 0; i < APP_UPLINK_FRAMES; ++i) {
+        size_t len = 0;
+        if (app_audio_bridge_capture_opus(frame, APP_AUDIO_FRAME_MAX, &len) == ESP_OK &&
+                app_xiaozhi_audio_send(frame, len) > 0) {
+            ++sent;
+        }
+        vTaskDelay(pdMS_TO_TICKS(APP_XIAOZHI_FRAME_DURATION));
+    }
+    heap_caps_free(frame);
+
+    (void)app_xiaozhi_audio_listen_stop();
+    char line[40];
+    snprintf(line, sizeof(line), "Sent %d frames", sent);
+    ESP_LOGI(TAG, "utterance sent: %d frames", sent);
+    set_state(APP_AS_THINKING, line);
+    vTaskDelete(NULL);
 }
 
 static void assistant_task(void *arg) {
@@ -700,12 +793,8 @@ static void assistant_task(void *arg) {
         set_state(APP_AS_ERROR, use_mqtt ? "MQTT failed" : "WebSocket failed");
     }
 
-    /* P5: local audio loopback regardless of cloud result (validates the chain). */
-    if (app_audio_bridge_init() == ESP_OK) {
-        xTaskCreate(audio_loopback_task, "audio_lb", 6144, NULL, 5, NULL);
-    } else {
-        set_state(APP_AS_ERROR, "Audio init failed");
-    }
+    /* Audio starts when the transport reports the channel open: the server's
+     * sample rate is only known then, and the codec must match it. */
 
     vTaskDelete(NULL);
 }
@@ -743,6 +832,14 @@ void app_main(void) {
     s_connect_queue = xQueueCreate(1, sizeof(wifi_connect_result_t));
     if (s_connect_queue == NULL) {
         ESP_LOGE(TAG, "Could not create connect result queue");
+        return;
+    }
+
+    /* Playback queue: about a third of a second of downlink audio. Frames are
+     * dropped when it fills rather than blocking the transport callback. */
+    s_play_queue = xQueueCreate(6, sizeof(audio_frame_t *));
+    if (s_play_queue == NULL) {
+        ESP_LOGE(TAG, "Could not create playback queue");
         return;
     }
 

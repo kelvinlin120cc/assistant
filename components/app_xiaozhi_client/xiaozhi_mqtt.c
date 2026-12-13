@@ -63,23 +63,105 @@ static int publish_json(const char *json) {
     return esp_mqtt_client_publish(ctx->mqtt, topic, json, (int)strlen(json), 0, 0);
 }
 
+/** Decode a hex string of exactly 32 characters into 16 bytes. */
+static bool hex_decode_16(const char *hex, uint8_t out[16]) {
+    if (hex == NULL || strlen(hex) != 32) {
+        return false;
+    }
+    for (size_t i = 0; i < 16; ++i) {
+        unsigned value = 0;
+        if (sscanf(hex + i * 2, "%2x", &value) != 1) {
+            return false;
+        }
+        out[i] = (uint8_t)value;
+    }
+    return true;
+}
+
+/** Ask the server to open the UDP audio channel.
+ *
+ *  Only valid after the MCP handshake: on this transport the server answers a
+ *  websocket-style hello (or any other non-MCP message) with {"type":"goodbye"}
+ *  and drops the session. The hello must be version 3 with transport "udp". */
+static void open_audio_channel(void) {
+    xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
+    char hello[256];
+    snprintf(hello, sizeof(hello),
+             "{\"type\":\"hello\",\"version\":3,\"transport\":\"udp\","
+             "\"features\":{\"aec\":false,\"mcp\":false},"
+             "\"audio_params\":{\"format\":\"opus\",\"sample_rate\":%d,"
+             "\"channels\":1,\"frame_duration\":%d}}",
+             APP_XIAOZHI_SAMPLE_RATE, APP_XIAOZHI_FRAME_DURATION);
+    ctx->awaiting_hello = true;
+    if (publish_json(hello) < 0) {
+        ctx->awaiting_hello = false;
+        ESP_LOGE(TAG, "audio channel hello publish failed");
+        return;
+    }
+    ESP_LOGI(TAG, "audio channel hello sent (version 3, transport udp)");
+}
+
+/** Handle the server hello: it carries the session id and the UDP endpoint. */
+static void handle_server_hello(cJSON *root) {
+    xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
+    ctx->awaiting_hello = false;
+
+    cJSON *version = cJSON_GetObjectItem(root, "version");
+    cJSON *transport = cJSON_GetObjectItem(root, "transport");
+    if (!cJSON_IsNumber(version) || version->valueint != 3 ||
+            !cJSON_IsString(transport) || strcmp(transport->valuestring, "udp") != 0) {
+        ESP_LOGE(TAG, "unsupported server hello (version/transport)");
+        return;
+    }
+
+    cJSON *session = cJSON_GetObjectItem(root, "session_id");
+    if (cJSON_IsString(session)) {
+        snprintf(ctx->session_id, sizeof(ctx->session_id), "%s", session->valuestring);
+    }
+
+    cJSON *audio = cJSON_GetObjectItem(root, "audio_params");
+    if (cJSON_IsObject(audio)) {
+        cJSON *rate = cJSON_GetObjectItem(audio, "sample_rate");
+        if (cJSON_IsNumber(rate) && rate->valueint > 0) {
+            ctx->server_sample_rate = (uint32_t)rate->valueint;
+        }
+    }
+
+    cJSON *udp = cJSON_GetObjectItem(root, "udp");
+    cJSON *server = cJSON_IsObject(udp) ? cJSON_GetObjectItem(udp, "server") : NULL;
+    cJSON *port = cJSON_IsObject(udp) ? cJSON_GetObjectItem(udp, "port") : NULL;
+    cJSON *key_hex = cJSON_IsObject(udp) ? cJSON_GetObjectItem(udp, "key") : NULL;
+    cJSON *nonce_hex = cJSON_IsObject(udp) ? cJSON_GetObjectItem(udp, "nonce") : NULL;
+    uint8_t key[16];
+    uint8_t nonce[16];
+    if (!cJSON_IsString(server) || !cJSON_IsNumber(port) || port->valueint <= 0 ||
+            !cJSON_IsString(key_hex) || !cJSON_IsString(nonce_hex) ||
+            !hex_decode_16(key_hex->valuestring, key) ||
+            !hex_decode_16(nonce_hex->valuestring, nonce)) {
+        ESP_LOGE(TAG, "server hello has no usable udp endpoint");
+        return;
+    }
+
+    const esp_err_t err = xiaozhi_udp_open(
+        server->valuestring, port->valueint, key, nonce, ctx->server_sample_rate);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "udp channel open failed: %s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI(TAG, "audio channel ready: session=%s rate=%u",
+             ctx->session_id, (unsigned)ctx->server_sample_rate);
+    xiaozhi_emit(APP_XZ_EVT_CHANNEL_OPEN, NULL, 0);
+}
+
 /** Answer one MCP request as the MCP server the device is expected to be.
  *
  *  The server opens JSON-RPC over MQTT right after the broker connection:
- *  initialize (id 10000), notifications/initialized, then tools/list. The
- *  session is dropped if the device stays silent, and -- observed on the device
- *  and reproduced from a PC client -- also dropped if the device sends the
- *  websocket-style {"type":"hello"} message, so the hello is not used here. */
-static void handle_mcp_message(const char *json, size_t len) {
-    cJSON *root = cJSON_ParseWithLength(json, len);
-    if (root == NULL) {
-        return;
-    }
-    cJSON *type = cJSON_GetObjectItem(root, "type");
+ *  initialize (id 10000), notifications/initialized, then tools/list. Answering
+ *  tools/list completes the handshake, which is when the audio channel hello is
+ *  allowed to go out. @p root is already parsed by handle_message(). */
+static void handle_mcp_message(cJSON *root) {
     cJSON *payload = cJSON_GetObjectItem(root, "payload");
-    if (!cJSON_IsString(type) || !cJSON_IsObject(payload) ||
-            strcmp(type->valuestring, "mcp") != 0) {
-        cJSON_Delete(root);
+    if (!cJSON_IsObject(payload)) {
         return;
     }
 
@@ -89,41 +171,67 @@ static void handle_mcp_message(const char *json, size_t len) {
 
     if (strcmp(name, "initialize") == 0) {
         cJSON *reply = cJSON_CreateObject();
-        if (reply != NULL) {
-            cJSON_AddStringToObject(reply, "type", "mcp");
-            cJSON *inner = cJSON_AddObjectToObject(reply, "payload");
-            cJSON_AddStringToObject(inner, "jsonrpc", "2.0");
-            if (cJSON_IsNumber(id)) {
-                cJSON_AddNumberToObject(inner, "id", id->valuedouble);
-            }
-            cJSON *result = cJSON_AddObjectToObject(inner, "result");
-            cJSON_AddStringToObject(result, "protocolVersion", "2024-11-05");
-            cJSON_AddObjectToObject(result, "capabilities");
-            cJSON *info = cJSON_AddObjectToObject(result, "serverInfo");
-            cJSON_AddStringToObject(info, "name", "esp-mosaico-assistant");
-            cJSON_AddStringToObject(info, "version", "1.0.0");
-            char *text = cJSON_PrintUnformatted(reply);
-            if (text != NULL) {
-                publish_json(text);
-                ESP_LOGI(TAG, "answered mcp initialize (id=%.0f)", id->valuedouble);
-                free(text);
-            }
-            cJSON_Delete(reply);
+        if (reply == NULL) {
+            return;
         }
+        cJSON_AddStringToObject(reply, "type", "mcp");
+        cJSON *inner = cJSON_AddObjectToObject(reply, "payload");
+        cJSON_AddStringToObject(inner, "jsonrpc", "2.0");
+        if (cJSON_IsNumber(id)) {
+            cJSON_AddNumberToObject(inner, "id", id->valuedouble);
+        }
+        cJSON *result = cJSON_AddObjectToObject(inner, "result");
+        cJSON_AddStringToObject(result, "protocolVersion", "2024-11-05");
+        cJSON_AddObjectToObject(result, "capabilities");
+        cJSON *info = cJSON_AddObjectToObject(result, "serverInfo");
+        cJSON_AddStringToObject(info, "name", "esp-mosaico-assistant");
+        cJSON_AddStringToObject(info, "version", "1.0.0");
+        char *text = cJSON_PrintUnformatted(reply);
+        if (text != NULL) {
+            publish_json(text);
+            ESP_LOGI(TAG, "answered mcp initialize (id=%.0f)",
+                     cJSON_IsNumber(id) ? id->valuedouble : 0.0);
+            free(text);
+        }
+        cJSON_Delete(reply);
     } else if (strcmp(name, "tools/list") == 0) {
-        xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
         char reply[160];
         const int rid = cJSON_IsNumber(id) ? (int)id->valuedouble : 0;
         snprintf(reply, sizeof(reply),
                  "{\"type\":\"mcp\",\"payload\":{\"jsonrpc\":\"2.0\",\"id\":%d,"
                  "\"result\":{\"tools\":[]}}}", rid);
-        (void)ctx;
         publish_json(reply);
         ESP_LOGI(TAG, "answered mcp tools/list (id=%d, no tools)", rid);
+        /* Handshake complete: now the audio channel hello is accepted. */
+        open_audio_channel();
     } else {
         ESP_LOGI(TAG, "mcp notification/other: %s", name);
     }
+}
 
+/** Dispatch one server message by its "type". */
+static void handle_message(const char *json, size_t len) {
+    cJSON *root = cJSON_ParseWithLength(json, len);
+    if (root == NULL) {
+        return;
+    }
+    cJSON *type = cJSON_GetObjectItem(root, "type");
+    if (!cJSON_IsString(type)) {
+        cJSON_Delete(root);
+        return;
+    }
+    const char *name = type->valuestring;
+    if (strcmp(name, "mcp") == 0) {
+        handle_mcp_message(root);
+    } else if (strcmp(name, "hello") == 0) {
+        handle_server_hello(root);
+    } else if (strcmp(name, "goodbye") == 0) {
+        ESP_LOGW(TAG, "server said goodbye; closing the audio channel");
+        xiaozhi_udp_close();
+        xiaozhi_emit(APP_XZ_EVT_CHANNEL_CLOSED, NULL, 0);
+    } else {
+        ESP_LOGI(TAG, "server message type=%s", name);
+    }
     cJSON_Delete(root);
 }
 
@@ -164,7 +272,7 @@ void xiaozhi_mqtt_event_handler(void *handler_arg, esp_event_base_t base,
             ESP_LOGI(TAG, "mqtt data topic=%.*s len=%d",
                      (int)(ev->topic_len > 0 ? ev->topic_len : 0),
                      ev->topic != NULL ? ev->topic : "", ev->data_len);
-            handle_mcp_message(ev->data, (size_t)ev->data_len);
+            handle_message(ev->data, (size_t)ev->data_len);
             /* Forwarded through the session-event name: the payload is what the
              * transport delivered. The UI shows a bounded prefix, so MCP
              * handshake traffic also proves the session without extra plumbing. */
@@ -279,4 +387,51 @@ void app_xiaozhi_mqtt_close(void) {
         ctx->mqtt = NULL;
     }
     xSemaphoreGive(ctx->ws_mutex);
+    xiaozhi_udp_close();
+}
+
+int app_xiaozhi_audio_send(const uint8_t *opus, size_t len) {
+    return xiaozhi_udp_send_audio(opus, len);
+}
+
+uint32_t app_xiaozhi_audio_sample_rate(void) {
+    return xiaozhi_udp_sample_rate();
+}
+
+bool app_xiaozhi_audio_is_open(void) {
+    return xiaozhi_udp_is_open();
+}
+
+/** Send one control message with the session id the server hello assigned.
+ *
+ *  The reference protocol puts session_id in every control message, and the
+ *  server answers a message without it with {"type":"goodbye"} (verified). */
+static esp_err_t send_session_command(const char *type, const char *state) {
+    xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
+    if (!xiaozhi_udp_is_open() || ctx->session_id[0] == '\0') {
+        return ESP_ERR_INVALID_STATE;
+    }
+    char msg[192];
+    if (state != NULL) {
+        snprintf(msg, sizeof(msg),
+                 "{\"session_id\":\"%s\",\"type\":\"%s\",\"state\":\"%s\"}",
+                 ctx->session_id, type, state);
+    } else {
+        snprintf(msg, sizeof(msg), "{\"session_id\":\"%s\",\"type\":\"%s\"}",
+                 ctx->session_id, type);
+    }
+    if (publish_json(msg) < 0) {
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "sent %s%s%s", type, state ? " state=" : "",
+             state ? state : "");
+    return ESP_OK;
+}
+
+esp_err_t app_xiaozhi_audio_listen_start(void) {
+    return send_session_command("listen", "start");
+}
+
+esp_err_t app_xiaozhi_audio_listen_stop(void) {
+    return send_session_command("listen", "stop");
 }
