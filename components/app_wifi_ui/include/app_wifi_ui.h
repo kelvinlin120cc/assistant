@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include <stdbool.h>
@@ -106,6 +106,16 @@ esp_err_t app_wifi_ui_handle_gsp_event(app_wifi_ui_handle_t h,
  */
 esp_err_t app_wifi_ui_set_ap_list(app_wifi_ui_handle_t h,
                                   const void *aps, size_t count);
+
+/** Mark which row is the network the device is configured for.
+ *
+ *  Drawn as a "current network" badge on that row. The application passes the
+ *  saved SSID before showing the list: opening the picker stops the station, so
+ *  the picker cannot read a live association to decide this itself. NULL or ""
+ *  clears the mark.
+ *
+ *  Safe from any task and before the deferred bind settles. */
+esp_err_t app_wifi_ui_set_current_ssid(app_wifi_ui_handle_t h, const char *ssid);
 
 /** Update the "Scanning..." / status line on the list page. */
 esp_err_t app_wifi_ui_set_list_hint(app_wifi_ui_handle_t h, const char *text);

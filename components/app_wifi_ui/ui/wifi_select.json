@@ -3,10 +3,10 @@
   "w": 480,
   "h": 480,
   "screen_bg": "#F6F6F3",
-  "font": "fonts/DejaVuSans.ttf",
+  "font": "fonts/NotoSansSC-Regular-subset.ttf",
   "default_font_size": 20,
   "swipe": false,
-  "font_charset": "← !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+  "font_charset": " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
   "objects": [
     {
       "type": "container",
@@ -27,9 +27,9 @@
       "y": 36,
       "w": 300,
       "h": 44,
-      "text": "SELECT NETWORK",
+      "text": "选择网络",
       "font_size": 26,
-      "font": "fonts/DejaVuSans-Bold.ttf",
+      "font": "fonts/NotoSansSC-Bold-subset.ttf",
       "fg_color": "#101010"
     },
     {
@@ -40,9 +40,10 @@
       "y": 82,
       "w": 400,
       "h": 30,
-      "text": "Tap a network to connect",
+      "text": "点击热点连接",
       "font_size": 20,
-      "fg_color": "#70706C"
+      "fg_color": "#70706C",
+      "font": "fonts/NotoSansSC-Regular-subset.ttf"
     },
     {
       "type": "container",
@@ -63,14 +64,16 @@
       "name": "row_ssid",
       "x": 0,
       "y": 0,
-      "w": 272,
+      "w": 210,
       "h": 26,
-      "text": "SSID",
+      "text": "网络名称",
       "font_size": 20,
       "fg_color": "#101010",
       "overflow": "ellipsis",
       "bind": "row_ssid",
-      "bind_target": "text"
+      "bind_target": "text",
+      "font": "fonts/NotoSansSC-Regular-subset.ttf",
+      "font_charset": " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~未连接"
     },
     {
       "type": "label",
@@ -78,14 +81,33 @@
       "name": "row_rssi",
       "x": 0,
       "y": 0,
-      "w": 80,
+      "w": 56,
       "h": 26,
-      "text": "-00",
+      "text": "强",
       "font_size": 17,
       "fg_color": "#70706C",
       "text_align": "right",
       "bind": "row_rssi",
-      "bind_target": "text"
+      "bind_target": "text",
+      "font": "fonts/NotoSansSC-Regular-subset.ttf",
+      "font_charset": "强弱中"
+    },
+    {
+      "type": "label",
+      "parent": 3,
+      "name": "row_badge",
+      "x": 0,
+      "y": 0,
+      "w": 78,
+      "h": 26,
+      "text": "",
+      "font": "fonts/NotoSansSC-Regular-subset.ttf",
+      "font_size": 15,
+      "fg_color": "#2F6B4F",
+      "text_align": "right",
+      "bind": "row_badge",
+      "bind_target": "text",
+      "font_charset": "当前网络"
     },
     {
       "type": "list",
@@ -120,12 +142,14 @@
       "y": 220,
       "w": 400,
       "h": 60,
-      "text": "Scanning...",
+      "text": "正在扫描…",
       "font_size": 22,
       "fg_color": "#9A9A94",
       "text_align": "center",
       "bind": "empty_hint",
-      "bind_target": "text"
+      "bind_target": "text",
+      "font": "fonts/NotoSansSC-Regular-subset.ttf",
+      "font_charset": "正在扫描…"
     },
     {
       "type": "label",
@@ -135,12 +159,13 @@
       "y": 396,
       "w": 400,
       "h": 56,
-      "text": "Portal: 192.168.4.1",
+      "text": "或访问 192.168.4.1",
       "font_size": 16,
       "fg_color": "#70706C",
       "text_align": "center",
       "bind": "portal_hint",
-      "bind_target": "text"
+      "bind_target": "text",
+      "font": "fonts/NotoSansSC-Regular-subset.ttf"
     },
     {
       "type": "container",
@@ -156,35 +181,37 @@
     },
     {
       "type": "label",
-      "parent": 9,
+      "parent": 10,
       "name": "pw_title",
       "x": 40,
       "y": 36,
       "w": 300,
       "h": 44,
-      "text": "PASSWORD",
+      "text": "密码",
       "font_size": 26,
-      "font": "fonts/DejaVuSans-Bold.ttf",
+      "font": "fonts/NotoSansSC-Bold-subset.ttf",
       "fg_color": "#101010"
     },
     {
       "type": "label",
-      "parent": 9,
+      "parent": 10,
       "name": "pw_ssid",
       "x": 40,
       "y": 80,
       "w": 400,
       "h": 32,
-      "text": "SSID",
+      "text": "网络名称",
       "font_size": 20,
       "fg_color": "#70706C",
       "overflow": "ellipsis",
       "bind": "pw_ssid",
-      "bind_target": "text"
+      "bind_target": "text",
+      "font": "fonts/NotoSansSC-Regular-subset.ttf",
+      "font_charset": " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~未连接"
     },
     {
       "type": "label",
-      "parent": 9,
+      "parent": 10,
       "name": "pw_field",
       "x": 40,
       "y": 124,
@@ -203,7 +230,7 @@
     },
     {
       "type": "keyboard",
-      "parent": 9,
+      "parent": 10,
       "name": "kb",
       "x": 40,
       "y": 196,
@@ -228,7 +255,7 @@
     },
     {
       "type": "label",
-      "parent": 9,
+      "parent": 10,
       "name": "pw_error",
       "x": 40,
       "y": 450,
@@ -239,7 +266,8 @@
       "fg_color": "#B3261E",
       "text_align": "center",
       "bind": "pw_error",
-      "bind_target": "text"
+      "bind_target": "text",
+      "font_charset": "连接失败密码错误请重试网络无法连"
     },
     {
       "type": "button",
@@ -249,7 +277,7 @@
       "y": 32,
       "w": 88,
       "h": 44,
-      "text": "← BACK",
+      "text": "返回",
       "font_size": 18,
       "fg_color": "#3A3A36",
       "bg_color": "#E8E8E2",
@@ -264,7 +292,8 @@
           "action": "call",
           "target_name": "on_back"
         }
-      ]
+      ],
+      "font": "fonts/NotoSansSC-Regular-subset.ttf"
     }
   ]
 }

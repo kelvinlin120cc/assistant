@@ -1,0 +1,4 @@
+﻿Noto Sans SC subset (SIL Open Font License 1.1)
+Source: NotoSansSC-VF.ttf (variable), instanced at wght 400/700 and subset to the
+glyphs this UI uses (206 glyphs: ASCII + the Chinese strings in the scenes).
+Generated for this project; keep app_status_ui/ui/fonts in sync.

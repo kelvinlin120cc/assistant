@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 
 #include "app_wifi_prov.h"
 #include "app_wifi_prov_ap_filter.h"
@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "esp_event.h"
+#include "esp_wifi.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "ssid_manager.h"
@@ -137,6 +138,18 @@ extern "C" esp_err_t app_wifi_prov_get_connected_ssid(char *out, size_t out_len)
         return ESP_ERR_NOT_FOUND;
     }
     snprintf(out, out_len, "%s", ssid.c_str());
+    return ESP_OK;
+}
+
+extern "C" esp_err_t app_wifi_prov_get_connected_rssi(int8_t *out) {
+    if (out == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    wifi_ap_record_t ap{};
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    *out = ap.rssi;
     return ESP_OK;
 }
 

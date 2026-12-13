@@ -132,11 +132,6 @@ static volatile bool s_portal_hint_pending;
  *  binding instruction -- the OTA response carries both an activation object
  *  and mqtt credentials, and the transport event is emitted last. */
 static volatile bool s_awaiting_binding;
-/** Set by the status page's CHANGE WIFI tap (render task), consumed by
- *  wifi_picker_task. Both the API call and the page switch are only safe off
- *  the render task. */
-static volatile bool s_change_wifi_pending;
-
 /** UI requests recorded on the render task and applied by the picker task.
  *  The GSP callback runs on the render task, so it may only set flags. */
 static volatile bool s_settings_pending;
@@ -149,6 +144,22 @@ static volatile bool s_start_on_channel_open;
 
 /** Set once the first frame has run and the opening page has been applied. */
 static bool s_ui_page_ready;
+
+/** UI requests from the settings page, recorded on the render task. */
+static volatile bool s_wifi_card_pending;
+static volatile bool s_retry_pending;
+
+/** Activation section state and the digits behind it. Owned by main: the code
+ *  is a platform answer, not a UI detail, and it must survive page switches. */
+static app_status_activation_t s_activation = APP_STATUS_ACT_OFFLINE;
+static char s_activation_code[8];
+
+/** SSID captured when the picker was opened.
+ *
+ *  The picker runs with the config AP up, which stops the station, so the live
+ *  accessor no longer reports the network the device is configured for. Reading
+ *  it before the AP starts is what keeps "current network" on the list. */
+static char s_picker_ssid[33];
 
 /** True from the microphone tap until the turn ends or is interrupted.
  *  The uplink task watches it so a second tap can stop the stream promptly. */
@@ -241,11 +252,60 @@ static void set_state(app_assistant_state_t state, const char *detail) {
 /** Connectivity line. Separate from set_status() so a later stage (OTA,
  *  WebSocket) cannot overwrite it and make a working Wi-Fi look like a
  *  provisioning failure. */
+/** Record a Wi-Fi stage transition.
+ *
+ *  The settings card renders the live state from the driver, so this is a
+ *  diagnostic trail rather than a second source of truth for the screen. */
 static void set_wifi(const char *s) {
-    if (application.status_ui) {
-        app_status_ui_set_wifi(application.status_ui, s);
-    }
     ESP_LOGI(TAG, "WIFI: %s", s);
+}
+
+/** Signal bars for the card: 4 strongest .. 1 weakest, 0 unknown. */
+static unsigned bars_from_rssi(int rssi) {
+    if (rssi == 0) {
+        return 0;
+    }
+    if (rssi >= -55) {
+        return 4;
+    }
+    if (rssi >= -65) {
+        return 3;
+    }
+    if (rssi >= -75) {
+        return 2;
+    }
+    return 1;
+}
+
+/** Refresh the settings network card from the driver. */
+static void sync_network_card(void) {
+    if (application.status_ui == NULL) {
+        return;
+    }
+    const bool connected = app_wifi_prov_is_connected();
+    char ssid[33] = "";
+    int8_t rssi = 0;
+    if (connected) {
+        (void)app_wifi_prov_get_connected_ssid(ssid, sizeof(ssid));
+        if (app_wifi_prov_get_connected_rssi(&rssi) != ESP_OK) {
+            rssi = 0;
+        }
+    }
+    (void)app_status_ui_set_network(application.status_ui, connected, ssid,
+                                    bars_from_rssi(rssi));
+}
+
+/** Apply one activation state to the settings page. */
+static void apply_activation(app_status_activation_t state, const char *code) {
+    if (code != NULL && code[0] != '\0') {
+        snprintf(s_activation_code, sizeof(s_activation_code), "%s", code);
+    } else if (state != APP_STATUS_ACT_CODE) {
+        s_activation_code[0] = '\0';
+    }
+    s_activation = state;
+    if (application.status_ui != NULL) {
+        (void)app_status_ui_set_activation(application.status_ui, state, s_activation_code);
+    }
 }
 
 static void on_wifi_ui_event(const app_wifi_ui_event_data_t *event, void *ctx);
@@ -261,6 +321,8 @@ static void cancel_network_change(void);
 static void request_change_network(void) {
     ESP_LOGI(TAG, "CHANGE WIFI requested from the status page");
     s_reprovisioning = true;
+    s_picker_ssid[0] = '\0';
+    (void)app_wifi_prov_get_connected_ssid(s_picker_ssid, sizeof(s_picker_ssid));
     const esp_err_t err = app_wifi_prov_start_config_ap();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "config AP unavailable: %s", esp_err_to_name(err));
@@ -286,6 +348,7 @@ static void open_settings(void) {
         request_change_network();
         return;
     }
+    sync_network_card();
     (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_SETTINGS);
 }
 
@@ -383,10 +446,6 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
      * display path cannot be exercised from the host. */
     ESP_LOGI(TAG, "UI event type=%d action=%u scene=%u", (int)event->type,
              (unsigned)event->action_id, (unsigned)event->scene_id);
-    if (app_status_ui_is_change_wifi_event(event)) {
-        s_change_wifi_pending = true;
-        return;
-    }
     if (app_status_ui_is_settings_event(event)) {
         s_settings_pending = true;
         return;
@@ -397,6 +456,14 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
     }
     if (app_status_ui_is_mic_event(event)) {
         s_mic_pending = true;
+        return;
+    }
+    if (app_status_ui_is_wifi_card_event(event)) {
+        s_wifi_card_pending = true;
+        return;
+    }
+    if (app_status_ui_is_retry_event(event)) {
+        s_retry_pending = true;
         return;
     }
     app_wifi_ui_handle_gsp_event(application.wifi_ui, event);
@@ -484,15 +551,92 @@ static void show_wifi_scene(void) {
 
 /** Re-read the scan snapshot into the picker. Cheap: reads the AP's cached
  *  results, never triggers a scan. */
+/** Publish the scan to the picker, with the configured network pinned first.
+ *
+ *  Opening the picker stops the station by design, so the network the device is
+ *  configured for may be missing from the scan (it drops out of the results as
+ *  soon as the link is gone) or found only later. Pinning it keeps the answer to
+ *  "which network am I on?" on the first row either way; when the scan does have
+ *  it, the row is moved rather than duplicated. */
 static void refresh_ap_list(void) {
     if (application.wifi_ui == NULL || application.wifi_picker_failed) {
         return;
     }
+    char current[33] = "";
+    if (s_picker_ssid[0] != '\0') {
+        snprintf(current, sizeof(current), "%s", s_picker_ssid);
+    } else {
+        (void)app_wifi_prov_get_connected_ssid(current, sizeof(current));
+    }
+    const bool has_current = current[0] != '\0';
+    (void)app_wifi_ui_set_current_ssid(application.wifi_ui, has_current ? current : NULL);
+
     app_wifi_prov_ap_t aps[APP_WIFI_PROV_AP_LIST_MAX];
-    const size_t count = app_wifi_prov_get_ap_list(aps, APP_WIFI_PROV_AP_LIST_MAX);
-    app_wifi_ui_set_list_hint(application.wifi_ui,
-                              count == 0 ? "Scanning..." : "");
+    size_t count = app_wifi_prov_get_ap_list(aps, APP_WIFI_PROV_AP_LIST_MAX);
+    if (has_current) {
+        size_t at = count;
+        for (size_t i = 0; i < count; ++i) {
+            if (strcmp(aps[i].ssid, current) == 0) {
+                at = i;
+                break;
+            }
+        }
+        if (at == count) {
+            /* Absent from the scan: synthesise a row for it. The signal value is
+             * the live one when there is an association, otherwise unknown. */
+            if (count < APP_WIFI_PROV_AP_LIST_MAX) {
+                memmove(&aps[1], &aps[0], count * sizeof(aps[0]));
+                memset(&aps[0], 0, sizeof(aps[0]));
+                snprintf(aps[0].ssid, sizeof(aps[0].ssid), "%s", current);
+                int8_t rssi = 0;
+                if (app_wifi_prov_get_connected_rssi(&rssi) != ESP_OK) {
+                    rssi = -60;
+                }
+                aps[0].rssi = rssi;
+                ++count;
+            }
+        } else if (at > 0) {
+            const app_wifi_prov_ap_t pinned = aps[at];
+            memmove(&aps[1], &aps[0], at * sizeof(aps[0]));
+            aps[0] = pinned;
+        }
+    }
+
+    app_wifi_ui_set_list_hint(application.wifi_ui, count == 0 ? "正在扫描…" : "");
     app_wifi_ui_set_ap_list(application.wifi_ui, aps, count);
+}
+
+/** Re-query the platform for an activation code, off the UI task.
+ *
+ *  The OTA exchange is a TLS handshake, so it gets its own short-lived task: the
+ *  picker task must keep servicing the page, and the block would otherwise be a
+ *  visible stall. The reply is applied directly because it is a one-shot query,
+ *  not the event stream the boot path listens to. */
+static void activation_retry_task(void *arg) {
+    (void)arg;
+    app_xiaozhi_ota_t *ota = calloc(1, sizeof(*ota));
+    if (ota == NULL) {
+        apply_activation(APP_STATUS_ACT_FAILED, NULL);
+        vTaskDelete(NULL);
+        return;
+    }
+    if (app_xiaozhi_ota_query(ota) != ESP_OK) {
+        apply_activation(APP_STATUS_ACT_FAILED, NULL);
+    } else if (ota->has_activation) {
+        apply_activation(APP_STATUS_ACT_CODE, ota->activation_code);
+    } else {
+        apply_activation(APP_STATUS_ACT_BOUND, NULL);
+    }
+    free(ota);
+    vTaskDelete(NULL);
+}
+
+static void request_activation_retry(void) {
+    ESP_LOGI(TAG, "activation retry requested from the settings page");
+    if (xTaskCreate(activation_retry_task, "act_retry", 8192, NULL, 3, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "activation retry task creation failed");
+        apply_activation(APP_STATUS_ACT_FAILED, NULL);
+    }
 }
 
 static void wifi_picker_task(void *arg) {
@@ -506,13 +650,23 @@ static void wifi_picker_task(void *arg) {
              * rather than in app_main where the request would be dropped. */
             (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
         }
-        if (s_change_wifi_pending) {
-            s_change_wifi_pending = false;
-            request_change_network();
-        }
+
         if (s_settings_pending) {
             s_settings_pending = false;
             open_settings();
+        }
+        if (s_wifi_card_pending) {
+            s_wifi_card_pending = false;
+            request_change_network();
+        }
+        if (s_retry_pending) {
+            s_retry_pending = false;
+            request_activation_retry();
+        }
+        /* The card mirrors a link that can drop on its own, so it is refreshed
+         * rather than only on events. */
+        if ((ticks % 2) == 0) {
+            sync_network_card();
         }
         if (s_back_pending) {
             s_back_pending = false;
@@ -619,6 +773,11 @@ static void cancel_network_change(void) {
     ESP_LOGI(TAG, "picker BACK pressed (changing=%d)", (int)was_changing);
     s_reprovisioning = false;
     show_status_scene();
+    /* The picker is entered from the settings card, so back goes there. */
+    if (application.status_ui != NULL) {
+        sync_network_card();
+        (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_SETTINGS);
+    }
 
     if (app_wifi_prov_is_connected()) {
         return;   // nothing was interrupted
@@ -667,7 +826,7 @@ static void poll_connect_results(void) {
             // the hint, so the error text must be the last word on that line.
             refresh_ap_list();
             app_wifi_ui_show_result(application.wifi_ui, false,
-                                    "Wrong password or out of range");
+                                    "密码错误或信号太弱");
         }
     }
 }
@@ -683,19 +842,19 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
              * not know yet. Restore the dashes so the code line reads as
              * "no code to enter" -- an empty string renders the font's
              * fallback glyph as a lone question mark. */
-            if (application.status_ui != NULL) {
-                app_status_ui_set_code(application.status_ui, "------");
-                app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
+            if (s_activation_code[0] == '\0') {
+                apply_activation(APP_STATUS_ACT_BOUND, NULL);
             }
             break;
         case APP_XZ_EVT_ACTIVATION_CODE:
             if (data && len == 6) {
                 char code[7];
                 snprintf(code, sizeof(code), "%.*s", (int)len, data);
+                apply_activation(APP_STATUS_ACT_CODE, code);
                 if (application.status_ui) {
-                    app_status_ui_set_code(application.status_ui, code);
-                    /* Nothing else matters until the code is entered, so the
-                     * avatar page gives way to the code page. */
+                    /* The code is what the user came for, so show the page that
+                     * carries it. */
+                    sync_network_card();
                     app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_SETTINGS);
                 }
                 s_awaiting_binding = true;
@@ -705,12 +864,9 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             break;
         case APP_XZ_EVT_BOUND:
             s_awaiting_binding = false;
-            if (application.status_ui) {
-                // The code has been redeemed; leaving six digits on screen
-                // invites a second, rejected entry.
-                app_status_ui_set_code(application.status_ui, "------");
-                app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
-            }
+            /* Keep the user where they are: the section itself now reports
+             * success, and jumping away would hide the confirmation. */
+            apply_activation(APP_STATUS_ACT_BOUND, NULL);
             set_state(APP_AS_WIFI_READY, "Bound");
             ESP_LOGI(TAG, "device bound to the account");
             break;
@@ -737,6 +893,9 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             snprintf(line, sizeof(line), "RX: %.*s", keep,
                      (data != NULL) ? data : "");
             set_status(line);
+            if (s_activation_code[0] == '\0') {
+                apply_activation(APP_STATUS_ACT_FAILED, NULL);
+            }
             break;
         }
         case APP_XZ_EVT_CHANNEL_OPEN: {

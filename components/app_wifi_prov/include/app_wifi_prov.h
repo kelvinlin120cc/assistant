@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include <stdbool.h>
@@ -72,6 +72,14 @@ esp_err_t app_wifi_prov_start_config_ap(void);
  *  app_wifi_prov_is_connected() for that. */
 esp_err_t app_wifi_prov_get_connected_ssid(char *out, size_t out_len);
 
+/** RSSI of the current association in dBm (negative).
+ *
+ *  Distinct from app_wifi_prov_get_connected_ssid(): that reports the saved
+ *  target even while the station is down, this reports a live association and
+ *  fails when there is none. The settings card shows both together, so the
+ *  caller can present "name + strength" only when the link really exists. */
+esp_err_t app_wifi_prov_get_connected_rssi(int8_t *out);
+
 /** Hardware MAC in "aa:bb:cc:dd:ee:ff" form; copies at most out_len-1 bytes. */
 esp_err_t app_wifi_prov_get_mac(char *out, size_t out_len);
 
@@ -101,7 +109,7 @@ size_t app_wifi_prov_get_ap_list(app_wifi_prov_ap_t *out, size_t cap);
  *
  * BLOCKING for up to ~10 s (25 s on 5 GHz-capable targets) while the driver
  * associates; never call this from the UI/render task. On success the
- * credentials are already in NVS but the station is left DISCONNECTED — call
+ * credentials are already in NVS but the station is left DISCONNECTED 鈥?call
  * app_wifi_prov_start() to establish the connection that actually persists.
  *
  * @return ESP_OK when the AP accepted the credentials, ESP_ERR_INVALID_ARG

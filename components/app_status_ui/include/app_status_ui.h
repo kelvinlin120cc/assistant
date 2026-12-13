@@ -11,8 +11,9 @@ extern "C" {
 #endif
 
 /** Status scene: a home screen with the digital human and the two controls the
- *  product needs, plus a settings page behind the gear icon. Device code and
- *  Wi-Fi details live on the settings page so the home screen stays clean.
+ *  product needs, plus a settings page behind the gear icon. The settings page
+ *  carries the two pieces of configuration the user may need: the network the
+ *  device is on, and the xiaozhi platform activation code.
  *  Ownership of `ui` stays with the caller. */
 typedef struct app_status_ui *app_status_ui_handle_t;
 
@@ -25,24 +26,46 @@ esp_err_t app_status_ui_create(esp_gsp_handle_t ui, app_status_ui_handle_t *out)
 /** Which page of the status scene is showing. */
 typedef enum {
     APP_STATUS_PAGE_HOME = 0,   /**< Avatar with the settings and microphone controls. */
-    APP_STATUS_PAGE_SETTINGS,   /**< Wi-Fi status, device code, CHANGE WIFI. */
+    APP_STATUS_PAGE_SETTINGS,   /**< Network status, activation code, retry. */
 } app_status_page_t;
+
+/** What the activation section of the settings page is showing.
+ *
+ *  These are wire failures and platform answers, not UI details: CODE means the
+ *  six digits are valid and the platform is still waiting for them, BOUND means
+ *  the platform confirmed the binding, FAILED means the code could not be
+ *  fetched at all (offer a retry), OFFLINE means there is no network yet. */
+typedef enum {
+    APP_STATUS_ACT_CODE = 0,   /**< Six digits on screen, not yet activated. */
+    APP_STATUS_ACT_BOUND,      /**< Activation completed. */
+    APP_STATUS_ACT_FAILED,     /**< The code could not be fetched. */
+    APP_STATUS_ACT_OFFLINE,    /**< No network, so no code yet. */
+} app_status_activation_t;
 
 /** Show the home page or the settings page. Called on the UI loop. */
 esp_err_t app_status_ui_show_page(app_status_ui_handle_t h, app_status_page_t page);
 
-/** Set the status line shown on the settings page, e.g. "Waiting for binding". */
+/** Set the status line kept for diagnostics; it is not drawn.
+ *
+ *  The settings page shows configuration only, so state reporting moved to the
+ *  microphone icon and the activation section. The setter stays because many
+ *  call sites still record progress through it. */
 esp_err_t app_status_ui_set_status(app_status_ui_handle_t h, const char *text);
 
-/** Set the Wi-Fi line shown on the settings page, e.g. "Wi-Fi HiWiFi", "Wi-Fi off".
+/** Update the network card: name, state line and signal bars.
  *
- *  Kept separate from the status line so a later stage (OTA, WebSocket) cannot
- *  overwrite the connectivity information and make the user think provisioning
- *  failed. */
-esp_err_t app_status_ui_set_wifi(app_status_ui_handle_t h, const char *text);
+ *  @param connected  true when the station has an address.
+ *  @param ssid       Connected network name; ignored when @p connected is false.
+ *  @param bars       Signal strength 0-4, 0 shows an empty indicator. */
+esp_err_t app_status_ui_set_network(app_status_ui_handle_t h, bool connected,
+                                    const char *ssid, unsigned bars);
 
-/** Set the six-digit code shown on the settings page; pass "" to clear. */
-esp_err_t app_status_ui_set_code(app_status_ui_handle_t h, const char *six_digits);
+/** Select the activation section and, for @p APP_STATUS_ACT_CODE, its digits.
+ *
+ *  @param state  Which section to show.
+ *  @param code   Six digits for ACT_CODE; NULL or "" elsewhere. */
+esp_err_t app_status_ui_set_activation(app_status_ui_handle_t h,
+                                       app_status_activation_t state, const char *code);
 
 /** Reflect whether a conversation is running by swapping the microphone icon.
  *
@@ -55,10 +78,11 @@ esp_err_t app_status_ui_set_mic_active(app_status_ui_handle_t h, bool active);
  *  A GSP instance exposes one application event callback, so `main` registers it
  *  once and routes: these claim their control, everything else goes to the Wi-Fi
  *  picker. */
-bool app_status_ui_is_change_wifi_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_settings_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_back_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_mic_event(const esp_gsp_event_t *event);
+bool app_status_ui_is_wifi_card_event(const esp_gsp_event_t *event);
+bool app_status_ui_is_retry_event(const esp_gsp_event_t *event);
 
 void app_status_ui_destroy(app_status_ui_handle_t *h);
 

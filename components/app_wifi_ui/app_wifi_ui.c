@@ -90,6 +90,12 @@ struct app_wifi_ui {
     char ssid[33];
     char password[PASSWORD_CAPACITY];
 
+    /** Network the device is configured for, so its row can be marked. Written
+     *  by the application before the list is shown; the picker never infers it
+     *  from the scan, because entering the picker drops the station. */
+    char current_ssid[33];
+    bool has_current;
+
     /* Row taps arrive in the pointer observer, which runs on the render task.
      * Every select_ap() does a burst of GSP state changes (7 setters, a page
      * swap and a caret re-arm). Issuing that burst from inside the render
@@ -103,10 +109,11 @@ struct app_wifi_ui {
 };
 
 static const char *rssi_hint(int8_t rssi) {
-    // Coarse bucket: a numeric dBm on a 20 px label reads as noise.
-    if (rssi >= -55) return "STR";
-    if (rssi >= -70) return "OK";
-    return "WEAK";
+    // Coarse bucket: a numeric dBm on a 20 px label reads as noise, and three
+    // Chinese glyphs are narrower than the Latin words they replaced.
+    if (rssi >= -55) return "强";
+    if (rssi >= -70) return "中";
+    return "弱";
 }
 
 static esp_err_t bind_row(esp_gsp_handle_t gsp, esp_gsp_row_t row,
@@ -121,6 +128,15 @@ static esp_err_t bind_row(esp_gsp_handle_t gsp, esp_gsp_row_t row,
     // *_set_row_* ones take an esp_gsp_widget_t and belong to manual builds.
     esp_err_t err = gsp_wifi_select_wifi_row_row_set_row_ssid_text(gsp, row,
                                                                    ap->ssid);
+    if (err != ESP_OK) {
+        return err;
+    }
+    // The badge marks the network the device is configured for. Entering the
+    // picker drops the station by design, so this is the saved target rather
+    // than a live association.
+    const bool current = h->has_current && strcmp(ap->ssid, h->current_ssid) == 0;
+    err = gsp_wifi_select_wifi_row_row_set_row_badge_text(gsp, row,
+                                                          current ? "当前网络" : "");
     if (err != ESP_OK) {
         return err;
     }
@@ -567,6 +583,20 @@ esp_err_t app_wifi_ui_set_list_hint(app_wifi_ui_handle_t h, const char *text) {
         return ESP_OK;
     }
     return gsp_wifi_select_empty_hint_set_text(h->gsp, text);
+}
+
+esp_err_t app_wifi_ui_set_current_ssid(app_wifi_ui_handle_t h, const char *ssid) {
+    if (h == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (ssid == NULL || ssid[0] == '\0') {
+        h->current_ssid[0] = '\0';
+        h->has_current = false;
+        return ESP_OK;
+    }
+    snprintf(h->current_ssid, sizeof(h->current_ssid), "%s", ssid);
+    h->has_current = true;
+    return ESP_OK;
 }
 
 esp_err_t app_wifi_ui_set_portal_hint(app_wifi_ui_handle_t h, const char *text) {

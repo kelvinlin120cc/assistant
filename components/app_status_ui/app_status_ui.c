@@ -16,9 +16,21 @@
 
 static const char *TAG = "app_status_ui";
 
+/* Signal bar colours: the scene is RGB565, so the runtime colour setter takes a
+ * native value. The RGB888 helper converts, which keeps this file free of pixel
+ * format details. */
+#define BAR_ON 0x2F6B4F
+#define BAR_MID 0xA4691F
+#define BAR_OFF 0xD9D7CF
+
 struct app_status_ui {
     esp_gsp_handle_t ui;
 };
+
+static esp_err_t set_bar(esp_gsp_handle_t ui, gsp_component_key_t key, uint32_t rgb) {
+    return esp_gsp_component_set_color_rgb888(ui, key, rgb) == ESP_GSP_OK ? ESP_OK
+                                                                         : ESP_FAIL;
+}
 
 esp_err_t app_status_ui_open_bundle(esp_gsp_config_t *out_config) {
     if (!out_config) {
@@ -38,16 +50,17 @@ esp_err_t app_status_ui_create(esp_gsp_handle_t ui, app_status_ui_handle_t *out)
     }
     h->ui = ui;
     esp_gsp_err_t err = gsp_assistant_status_status_label_set_text(ui, "Booting");
-    if (err == ESP_GSP_OK) {
-        err = gsp_assistant_status_activation_code_set_text(ui, "------");
-    }
     if (err != ESP_GSP_OK) {
         free(h);
         return ESP_FAIL;
     }
     *out = h;
-    /* Start on the home page: the JSON ships the settings page hidden, and this
-     * makes the bind state match it before any code arrives. */
+    /* Every section ships visible so the compiler keeps its glyphs and geometry;
+     * the opening page and the activation section are chosen here instead of
+     * relying on the scene's `hidden` flag, which the runtime does not apply to
+     * containers. */
+    (void)app_status_ui_set_activation(h, APP_STATUS_ACT_OFFLINE, NULL);
+    (void)app_status_ui_set_network(h, false, NULL, 0);
     (void)app_status_ui_show_page(h, APP_STATUS_PAGE_HOME);
     return ESP_OK;
 }
@@ -60,17 +73,102 @@ esp_err_t app_status_ui_set_status(app_status_ui_handle_t h, const char *text) {
                ? ESP_OK : ESP_FAIL;
 }
 
-esp_err_t app_status_ui_set_wifi(app_status_ui_handle_t h, const char *text) {
-    if (!h || !text) {
+esp_err_t app_status_ui_set_network(app_status_ui_handle_t h, bool connected,
+                                    const char *ssid, unsigned bars) {
+    if (!h) {
         return ESP_ERR_INVALID_ARG;
     }
-    return gsp_assistant_status_wifi_label_set_text(h->ui, text) == ESP_GSP_OK
-               ? ESP_OK : ESP_FAIL;
+    const char *name = connected && ssid != NULL && ssid[0] != '\0' ? ssid : "未连接";
+    const char *sub = connected ? "当前网络" : "点击选择网络";
+
+    esp_gsp_err_t err = gsp_assistant_status_net_name_set_text(h->ui, name);
+    if (err == ESP_GSP_OK) {
+        err = gsp_assistant_status_net_sub_set_text(h->ui, sub);
+    }
+    if (err == ESP_GSP_OK) {
+        err = esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_NET_ON_VISIBLE, connected);
+    }
+    if (err == ESP_GSP_OK) {
+        err = esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_NET_OFF_VISIBLE, !connected);
+    }
+
+    /* Fill the bars left to right: below three bars the link is only usable for
+     * short replies, so those bars are shown in the warning colour. */
+    if (bars > 4) {
+        bars = 4;
+    }
+    const uint32_t on = bars >= 3 ? BAR_ON : BAR_MID;
+    const uint32_t levels[4] = {
+        bars > 0 ? on : BAR_OFF,
+        bars > 1 ? on : BAR_OFF,
+        bars > 2 ? on : BAR_OFF,
+        bars > 3 ? on : BAR_OFF,
+    };
+    const gsp_component_key_t keys[4] = {
+        GSP_ASSISTANT_STATUS_OBJ_KEY_BAR1,
+        GSP_ASSISTANT_STATUS_OBJ_KEY_BAR2,
+        GSP_ASSISTANT_STATUS_OBJ_KEY_BAR3,
+        GSP_ASSISTANT_STATUS_OBJ_KEY_BAR4,
+    };
+    esp_err_t bar_err = ESP_OK;
+    for (size_t i = 0; i < 4; ++i) {
+        if (set_bar(h->ui, keys[i], levels[i]) != ESP_OK) {
+            bar_err = ESP_FAIL;
+        }
+    }
+
+    if (err != ESP_GSP_OK || bar_err != ESP_OK) {
+        ESP_LOGE(TAG, "set_network(%d) failed: 0x%X", (int)connected, (unsigned)err);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
-bool app_status_ui_is_change_wifi_event(const esp_gsp_event_t *event) {
+esp_err_t app_status_ui_set_activation(app_status_ui_handle_t h,
+                                       app_status_activation_t state, const char *code) {
+    if (!h) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* Exactly one section is visible. The digits live in the code section, whose
+     * text is set here too, so a stale code cannot leak into another state. */
+    const bool show_code = state == APP_STATUS_ACT_CODE;
+    const bool show_bound = state == APP_STATUS_ACT_BOUND;
+    const bool show_failed = state == APP_STATUS_ACT_FAILED;
+    const bool show_offline = state == APP_STATUS_ACT_OFFLINE;
+
+    esp_gsp_err_t err = esp_gsp_set_visible(
+        h->ui, GSP_ASSISTANT_STATUS_BIND_CODE_SECTION_VISIBLE, show_code);
+    if (err == ESP_GSP_OK) {
+        err = esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_BOUND_SECTION_VISIBLE,
+                                  show_bound);
+    }
+    if (err == ESP_GSP_OK) {
+        err = esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_FAILED_SECTION_VISIBLE,
+                                  show_failed);
+    }
+    if (err == ESP_GSP_OK) {
+        err = esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_OFFLINE_SECTION_VISIBLE,
+                                  show_offline);
+    }
+    if (err == ESP_GSP_OK && show_code) {
+        err = gsp_assistant_status_activation_code_set_text(
+            h->ui, code != NULL && code[0] != '\0' ? code : "------");
+    }
+    if (err != ESP_GSP_OK) {
+        ESP_LOGE(TAG, "set_activation(%d) failed: 0x%X", (int)state, (unsigned)err);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+bool app_status_ui_is_wifi_card_event(const esp_gsp_event_t *event) {
     return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
-           gsp_assistant_status_event_is_on_change_wifi(event);
+           gsp_assistant_status_event_is_on_wifi_card(event);
+}
+
+bool app_status_ui_is_retry_event(const esp_gsp_event_t *event) {
+    return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
+           gsp_assistant_status_event_is_on_retry(event);
 }
 
 bool app_status_ui_is_settings_event(const esp_gsp_event_t *event) {
@@ -121,14 +219,6 @@ esp_err_t app_status_ui_set_mic_active(app_status_ui_handle_t h, bool active) {
         return ESP_FAIL;
     }
     return ESP_OK;
-}
-
-esp_err_t app_status_ui_set_code(app_status_ui_handle_t h, const char *six_digits) {
-    if (!h || !six_digits) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    return gsp_assistant_status_activation_code_set_text(h->ui, six_digits) == ESP_GSP_OK
-               ? ESP_OK : ESP_FAIL;
 }
 
 void app_status_ui_destroy(app_status_ui_handle_t *h) {
