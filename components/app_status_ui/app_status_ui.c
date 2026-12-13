@@ -92,6 +92,19 @@ esp_err_t app_status_ui_set_activation_mode(app_status_ui_handle_t h, bool activ
     return ESP_OK;
 }
 
+esp_err_t app_status_ui_set_mouth_open(app_status_ui_handle_t h, bool open) {
+    if (!h) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const esp_gsp_err_t err =
+        esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_MOUTH_OPEN_VISIBLE, open);
+    if (err != ESP_GSP_OK) {
+        ESP_LOGE(TAG, "set_visible(mouth_open,%d) failed: 0x%X", (int)open, (unsigned)err);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
 esp_err_t app_status_ui_set_code(app_status_ui_handle_t h, const char *six_digits) {
     if (!h || !six_digits) {
         return ESP_ERR_INVALID_ARG;

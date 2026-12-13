@@ -41,6 +41,14 @@ esp_err_t app_status_ui_set_code(app_status_ui_handle_t h, const char *six_digit
  *  CHANGE WIFI control. Must be called on the UI loop (render task). */
 esp_err_t app_status_ui_set_activation_mode(app_status_ui_handle_t h, bool activation);
 
+/** Show or hide the open-mouth sprite over the avatar.
+ *
+ *  A single open-mouth overlay is swapped against the closed avatar by the
+ *  caller; at the compositor's frame rate a fixed sprite toggled a few times a
+ *  second reads as speech, while a real animation would need far more frames
+ *  than the ui_apps partition can hold. Must be called on the UI loop. */
+esp_err_t app_status_ui_set_mouth_open(app_status_ui_handle_t h, bool open);
+
 /** True when @p event is the status page's CHANGE WIFI tap.
  *
  *  A GSP instance has one application event callback, so the composition root
