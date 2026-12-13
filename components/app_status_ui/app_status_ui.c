@@ -4,9 +4,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_log.h"
+
+// The scene-qualified bind IDs are only declared when this is set before the
+// include; in a multi-scene bundle the plain GSP_BIND_* names are #undef'd at
+// the end of the generated header.
+#define GSP_BUNDLE_ENABLE_RAW_IDS 1
 #include "bundle_gsp.h"
 #include "ui_bundle.h"
 #include "app_status_ui.h"
+
+static const char *TAG = "app_status_ui";
 
 struct app_status_ui {
     esp_gsp_handle_t ui;
@@ -38,6 +46,9 @@ esp_err_t app_status_ui_create(esp_gsp_handle_t ui, app_status_ui_handle_t *out)
         return ESP_FAIL;
     }
     *out = h;
+    /* Start on the avatar page: the JSON ships the activation page hidden, and
+     * this makes the bind state match it before any code arrives. */
+    (void)app_status_ui_set_activation_mode(h, false);
     return ESP_OK;
 }
 
@@ -60,6 +71,25 @@ esp_err_t app_status_ui_set_wifi(app_status_ui_handle_t h, const char *text) {
 bool app_status_ui_is_change_wifi_event(const esp_gsp_event_t *event) {
     return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
            gsp_assistant_status_event_is_on_change_wifi(event);
+}
+
+esp_err_t app_status_ui_set_activation_mode(app_status_ui_handle_t h, bool activation) {
+    if (!h) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* Both pages are full-screen containers whose visibility is a bind, so the
+     * render task applies them in order rather than the caller switching
+     * scenes. Showing one hides the other. */
+    const esp_gsp_err_t main_page = esp_gsp_set_visible(
+        h->ui, GSP_ASSISTANT_STATUS_BIND_MAIN_PAGE_VISIBLE, !activation);
+    const esp_gsp_err_t code_page = esp_gsp_set_visible(
+        h->ui, GSP_ASSISTANT_STATUS_BIND_ACTIVATION_PAGE_VISIBLE, activation);
+    if (main_page != ESP_GSP_OK || code_page != ESP_GSP_OK) {
+        ESP_LOGE(TAG, "activation mode %d failed: 0x%X/0x%X", (int)activation,
+                 (unsigned)main_page, (unsigned)code_page);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 esp_err_t app_status_ui_set_code(app_status_ui_handle_t h, const char *six_digits) {

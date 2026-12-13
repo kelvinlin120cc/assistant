@@ -85,6 +85,11 @@ typedef struct {
     uint32_t play_rate;
     /** Samples per 60 ms downlink frame at play_rate. */
     uint32_t play_samples;
+    /** Samples per downlink frame at the hardware rate (play_samples scaled by
+     *  HW_RATE/play_rate). The playback buffers are sized from this, not from
+     *  the uplink block, because the two directions use different frame
+     *  durations: encoding 20 ms, playback the server's 60 ms. */
+    uint32_t play_hw_samples;
 
     uint8_t *hw_in;        /* IO_CHUNK_BYTES */
     uint8_t *mono48k;      /* HW_SAMPLES * 2 */
@@ -118,6 +123,7 @@ esp_err_t app_audio_bridge_init(uint32_t encode_rate, uint32_t play_rate) {
     s_bridge.opus_rate = (encode_rate == 0) ? OPUS_RATE_DEFAULT : encode_rate;
     s_bridge.play_rate = (play_rate == 0) ? s_bridge.opus_rate : play_rate;
     s_bridge.play_samples = s_bridge.play_rate * PLAY_FRAME_MS / 1000;
+    s_bridge.play_hw_samples = HW_RATE * PLAY_FRAME_MS / 1000;
     if (s_bridge.play_samples == 0 || (HW_RATE % s_bridge.play_rate) != 0) {
         ESP_LOGE(TAG, "playback rate %u does not divide the hardware rate %u",
                  (unsigned)s_bridge.play_rate, (unsigned)HW_RATE);
@@ -218,8 +224,17 @@ esp_err_t app_audio_bridge_init(uint32_t encode_rate, uint32_t play_rate) {
                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_bridge.decoded16k = heap_caps_malloc(s_bridge.play_samples * 2,
                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_bridge.mono48k_back = heap_caps_malloc(HW_SAMPLES * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_bridge.stereo_out = heap_caps_malloc(IO_CHUNK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_bridge.mono48k_back = heap_caps_malloc(s_bridge.play_hw_samples * 2,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* Shared by both directions: the capture path writes IO_CHUNK_BYTES (20 ms
+     * stereo), the playback path writes play_hw_samples * stereo, which is
+     * larger. Size for the larger one. */
+    const size_t capture_out_bytes = IO_CHUNK_BYTES;
+    const size_t playback_out_bytes =
+        (size_t)s_bridge.play_hw_samples * HW_CHANNELS * (HW_BITS / 8);
+    s_bridge.stereo_out = heap_caps_malloc(
+        capture_out_bytes > playback_out_bytes ? capture_out_bytes : playback_out_bytes,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_bridge.hw_in || !s_bridge.mono48k || !s_bridge.mono16k ||
         !s_bridge.opus_buf || !s_bridge.decoded16k ||
         !s_bridge.mono48k_back || !s_bridge.stereo_out) {
@@ -348,7 +363,7 @@ esp_err_t app_audio_bridge_play_opus(const uint8_t *data, size_t len) {
         return ESP_FAIL;
     }
 
-    uint32_t back_samples = HW_SAMPLES;
+    uint32_t back_samples = s_bridge.play_hw_samples;
     ret = esp_ae_rate_cvt_process(s_bridge.rate_up, s_bridge.decoded16k,
                                   s_bridge.play_samples, s_bridge.mono48k_back,
                                   &back_samples);

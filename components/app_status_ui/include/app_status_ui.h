@@ -33,6 +33,14 @@ esp_err_t app_status_ui_set_wifi(app_status_ui_handle_t h, const char *text);
 /** Set the six-digit code; pass "" to clear. Must be called on the UI loop. */
 esp_err_t app_status_ui_set_code(app_status_ui_handle_t h, const char *six_digits);
 
+/** Choose between the avatar page and the activation page.
+ *
+ *  The activation page shows the six-digit code large, because until the device
+ *  is bound nothing else on screen matters; the avatar page shows the digital
+ *  human with the status and Wi-Fi lines beneath it. Both pages share the
+ *  CHANGE WIFI control. Must be called on the UI loop (render task). */
+esp_err_t app_status_ui_set_activation_mode(app_status_ui_handle_t h, bool activation);
+
 /** True when @p event is the status page's CHANGE WIFI tap.
  *
  *  A GSP instance has one application event callback, so the composition root

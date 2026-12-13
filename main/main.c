@@ -531,6 +531,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
              * fallback glyph as a lone question mark. */
             if (application.status_ui != NULL) {
                 app_status_ui_set_code(application.status_ui, "------");
+                app_status_ui_set_activation_mode(application.status_ui, false);
             }
             break;
         case APP_XZ_EVT_ACTIVATION_CODE:
@@ -539,6 +540,9 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                 snprintf(code, sizeof(code), "%.*s", (int)len, data);
                 if (application.status_ui) {
                     app_status_ui_set_code(application.status_ui, code);
+                    /* Nothing else matters until the code is entered, so the
+                     * avatar page gives way to the code page. */
+                    app_status_ui_set_activation_mode(application.status_ui, true);
                 }
                 s_awaiting_binding = true;
                 set_state(APP_AS_ACTIVATING, "Waiting for binding");
@@ -551,6 +555,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                 // The code has been redeemed; leaving six digits on screen
                 // invites a second, rejected entry.
                 app_status_ui_set_code(application.status_ui, "------");
+                app_status_ui_set_activation_mode(application.status_ui, false);
             }
             set_state(APP_AS_WIFI_READY, "Bound");
             ESP_LOGI(TAG, "device bound to the account");
