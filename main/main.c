@@ -143,6 +143,10 @@ static volatile bool s_settings_pending;
 static volatile bool s_back_pending;
 static volatile bool s_mic_pending;
 
+/** A microphone tap arrived before the channel was open: start the turn from
+ *  the channel-open event instead of dropping the request. */
+static volatile bool s_start_on_channel_open;
+
 /** Set once the first frame has run and the opening page has been applied. */
 static bool s_ui_page_ready;
 
@@ -299,10 +303,15 @@ static void start_conversation(void) {
         return;
     }
     if (!app_xiaozhi_audio_is_open()) {
-        /* The channel opens a few seconds after boot; a tap before that would
-         * only produce a failed listen request, so stay idle and say why. */
-        ESP_LOGW(TAG, "microphone tapped before the audio channel is open");
-        set_state(APP_AS_WIFI_READY, "Connecting...");
+        /* The server ends idle sessions; ask for a new channel and start the
+         * turn as soon as it arrives instead of refusing the tap. */
+        if (app_xiaozhi_audio_open_channel() == 0) {
+            s_start_on_channel_open = true;
+            set_state(APP_AS_WIFI_READY, "Connecting...");
+            ESP_LOGI(TAG, "microphone tapped without a channel; requested a new one");
+        } else {
+            set_state(APP_AS_ERROR, "No connection");
+        }
         return;
     }
     s_conversation_active = true;
@@ -366,6 +375,14 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
                         void *ctx) {
     (void)ui;
     (void)ctx;
+    if (event == NULL) {
+        return;
+    }
+    /* One line per event: without it a tap that the scene does not deliver is
+     * indistinguishable from one that was delivered and ignored, and this
+     * display path cannot be exercised from the host. */
+    ESP_LOGI(TAG, "UI event type=%d action=%u scene=%u", (int)event->type,
+             (unsigned)event->action_id, (unsigned)event->scene_id);
     if (app_status_ui_is_change_wifi_event(event)) {
         s_change_wifi_pending = true;
         return;
@@ -511,6 +528,7 @@ static void wifi_picker_task(void *arg) {
             s_picker_back_pending = false;
             cancel_network_change();
         }
+
         if (s_portal_hint_pending) {
             s_portal_hint_pending = false;
             update_portal_hint();
@@ -768,16 +786,40 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
 
             }
 #endif
+            /* A tap that arrived while the channel was down asked for a turn;
+             * now that the codec and playback task exist, honour it. */
+#if APP_AUDIO_ENABLE
+            if (s_start_on_channel_open) {
+                s_start_on_channel_open = false;
+                ESP_LOGI(TAG, "channel ready; starting the pending conversation");
+                start_conversation();
+            }
+#endif
             break;
         }
         case APP_XZ_EVT_CHANNEL_CLOSED:
             set_status("Channel closed");
+#if APP_AUDIO_ENABLE
+            /* The server ended the session: a live turn cannot continue. */
+            if (s_conversation_active) {
+                stop_conversation(false);
+            }
+#endif
             break;
 #if APP_AUDIO_ENABLE
         case APP_XZ_EVT_TTS_STOP:
             /* The reply finished: the turn is over, so the microphone icon goes
-             * back to idle without waiting for another tap. */
+             * back to idle without waiting for another tap. Any frame still
+             * queued belongs to that finished reply and must not be played:
+             * otherwise the playback task flips the state back to Speaking
+             * right after it went idle. */
             stop_conversation(false);
+            if (s_play_queue != NULL) {
+                audio_frame_t *pending = NULL;
+                while (xQueueReceive(s_play_queue, &pending, 0) == pdTRUE) {
+                    heap_caps_free(pending);
+                }
+            }
             break;
 #endif
         case APP_XZ_EVT_WS_AUDIO: {
@@ -944,7 +986,7 @@ static void audio_uplink_task(void *arg) {
             vTaskDelete(NULL);
             return;
         }
-        const bool trace = (i % 5) == 0;
+        const bool trace = (i % 25) == 0;
         size_t len = 0;
         const esp_err_t cap = app_audio_bridge_capture_opus(frame, APP_AUDIO_FRAME_MAX, &len);
         if (trace) {

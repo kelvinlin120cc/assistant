@@ -153,6 +153,14 @@ uint32_t app_xiaozhi_audio_sample_rate(void);
 /** True while the audio channel is open. */
 bool app_xiaozhi_audio_is_open(void);
 
+/** Ask the server for a new audio channel if none is open.
+ *
+ *  The server closes an idle session after a while; the MQTT session survives,
+ *  so sending the channel hello again opens a fresh one and the next channel-open
+ *  event carries its parameters. Returns 0 when a hello was sent (or a channel
+ *  was already open), -1 when the transport is gone. */
+int app_xiaozhi_audio_open_channel(void);
+
 /** Ask the server to start listening (needs an open channel and session id). */
 esp_err_t app_xiaozhi_audio_listen_start(void);
 

@@ -445,6 +445,22 @@ esp_err_t app_xiaozhi_audio_listen_stop(void) {
     return send_session_command("listen", "stop");
 }
 
+int app_xiaozhi_audio_open_channel(void) {
+    /* The server ends an idle session with {"type":"goodbye"} and the channel
+     * goes away; the MQTT session itself stays up, so a new hello opens a fresh
+     * one. Without this the microphone would be dead after the first idle
+     * timeout until the device rebooted. */
+    xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
+    if (ctx->mqtt == NULL) {
+        return -1;
+    }
+    if (xiaozhi_udp_is_open()) {
+        return 0;
+    }
+    open_audio_channel();
+    return 0;
+}
+
 esp_err_t app_xiaozhi_audio_abort(void) {
     /* "abort" carries no state field; the reference protocol sends it bare. */
     return send_session_command("abort", NULL);
