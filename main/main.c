@@ -105,6 +105,10 @@ static struct {
 /** Picker housekeeping period. Short so a CHANGE WIFI tap is serviced quickly;
  *  the AP snapshot itself is refreshed every APP_AP_REFRESH_TICKS of these. */
 #define APP_PICKER_TICK_MS 500
+/** Upper bound for one on-demand scan. A full active sweep of 13 channels takes
+ *  a few hundred ms; the margin covers a congested band without letting the
+ *  picker task stall. */
+#define APP_SCAN_TIMEOUT_MS 4000
 #define APP_AP_REFRESH_TICKS 10
 
 /** One on-device connect attempt, handed from the render task to a worker and
@@ -153,6 +157,14 @@ static volatile bool s_retry_pending;
  *  is a platform answer, not a UI detail, and it must survive page switches. */
 static app_status_activation_t s_activation = APP_STATUS_ACT_OFFLINE;
 static char s_activation_code[8];
+
+/** Consecutive failed on-screen join attempts while the device has no network.
+ *
+ *  The SoftAP stays off during normal network changes: the station scan that
+ *  serves the picker never touches it. It is started only when the screen alone
+ *  cannot provision the device, which is the one case a phone can still help. */
+static unsigned s_provision_failures;
+#define APP_FALLBACK_AP_AFTER_FAILURES 3
 
 /** SSID captured when the picker was opened.
  *
@@ -282,6 +294,13 @@ static void sync_network_card(void) {
     if (application.status_ui == NULL) {
         return;
     }
+    /* Binds belong to the scene that owns them. While the picker is on screen
+     * the settings page is not the current scene, so its binds do not resolve
+     * and the update is rejected with "Unknown bind ID" -- pointless work that
+     * also spams the log. The card is refreshed when the page is shown again. */
+    if (application.wifi_picker_active) {
+        return;
+    }
     const bool connected = app_wifi_prov_is_connected();
     char ssid[33] = "";
     int8_t rssi = 0;
@@ -314,22 +333,15 @@ static void cancel_network_change(void);
 
 /** Status-page action: reopen provisioning on a running device.
  *
- *  esp-wifi-connect stops the station when the config AP starts, so the
- *  connection drops by design. The picker then has a live scan (it reports
- *  nothing while the config AP is down). After the user picks a network the
- *  connect result triggers a restart so the whole bring-up sequence reruns. */
+ *  The list is served by a station-mode scan, so opening it does not touch the
+ *  current connection: no config AP is started and the station keeps its
+ *  address. The radio does leave the serving channel while sweeping, which is
+ *  why the scan is skipped while audio is playing. */
 static void request_change_network(void) {
     ESP_LOGI(TAG, "CHANGE WIFI requested from the status page");
     s_reprovisioning = true;
     s_picker_ssid[0] = '\0';
     (void)app_wifi_prov_get_connected_ssid(s_picker_ssid, sizeof(s_picker_ssid));
-    const esp_err_t err = app_wifi_prov_start_config_ap();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "config AP unavailable: %s", esp_err_to_name(err));
-        set_state(APP_AS_ERROR, "Change network failed");
-        return;
-    }
-    set_wifi("Wi-Fi off - choose a network");
     set_state(APP_AS_PROVISIONING, "Selecting network");
     show_wifi_scene();
 }
@@ -561,6 +573,15 @@ static void show_wifi_scene(void) {
 static void refresh_ap_list(void) {
     if (application.wifi_ui == NULL || application.wifi_picker_failed) {
         return;
+    }
+    /* A sweep takes the radio off the serving channel for a moment, so it is
+     * skipped while audio is streaming; the cached list stays on screen and the
+     * next idle refresh picks up changes. */
+    if (app_assistant_state_get() != APP_AS_SPEAKING) {
+        const esp_err_t err = app_wifi_prov_scan(APP_SCAN_TIMEOUT_MS);
+        if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
+            ESP_LOGW(TAG, "scan failed: %s", esp_err_to_name(err));
+        }
     }
     char current[33] = "";
     if (s_picker_ssid[0] != '\0') {
@@ -806,19 +827,19 @@ static void poll_connect_results(void) {
     }
     s_connect_in_flight = false;
     if (done.result == ESP_OK) {
-        ESP_LOGI(TAG, "Credentials accepted; starting station");
+        s_provision_failures = 0;
         if (s_reprovisioning) {
-            /* A new network was chosen on a running device. Reboot so the whole
-             * bring-up (Wi-Fi wait, OTA, activation) reruns cleanly instead of
-             * continuing with the task state of the previous network. */
+            /* A new network was chosen on a running device. The join already
+             * happened inside app_wifi_prov_connect(), which verified the
+             * address before returning, so the transport is the only thing left
+             * pointing at the old network. Reboot so OTA/transport/audio come
+             * up against the new one instead of half-continuing on the old. */
             set_status("Network changed - restarting");
             ESP_LOGI(TAG, "network changed on a running device; restarting");
             vTaskDelay(pdMS_TO_TICKS(800));
             esp_restart();
         }
-        // ConnectToWifi() leaves the station disconnected by design; this is
-        // what actually makes the connection persist across reboots.
-        app_wifi_prov_start();
+        ESP_LOGI(TAG, "Credentials accepted; station already joined");
     } else {
         ESP_LOGW(TAG, "Connect rejected: %s", esp_err_to_name(done.result));
         if (application.wifi_ui != NULL) {
@@ -827,6 +848,22 @@ static void poll_connect_results(void) {
             refresh_ap_list();
             app_wifi_ui_show_result(application.wifi_ui, false,
                                     "密码错误或信号太弱");
+            /* The previous network is still up, so the card keeps showing it;
+             * say so instead of leaving the user unsure whether they are offline. */
+            if (app_wifi_prov_is_connected()) {
+                sync_network_card();
+            } else if (!s_ever_connected && ++s_provision_failures >=
+                       APP_FALLBACK_AP_AFTER_FAILURES) {
+                /* The screen could not provision the device. Bring up the
+                 * captive portal as a last resort; the station is already down.
+                 * This never runs once any network has ever worked. */
+                ESP_LOGW(TAG, "%u on-screen attempts failed; starting the SoftAP fallback",
+                         s_provision_failures);
+                s_provision_failures = 0;
+                if (app_wifi_prov_start_config_ap() == ESP_OK) {
+                    set_wifi("Fallback portal active");
+                }
+            }
         }
     }
 }

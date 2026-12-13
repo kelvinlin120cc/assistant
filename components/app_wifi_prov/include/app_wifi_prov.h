@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include <stdbool.h>
@@ -58,14 +58,25 @@ esp_err_t app_wifi_prov_start(void);
 /** True once the station has a valid IP. */
 bool app_wifi_prov_is_connected(void);
 
-/** Re-enter provisioning on a running device: starts the config AP (and its
- *  APSTA scan) again. The library stops the station when it does this, so the
- *  caller must expect the connection to drop.
+/** Fallback only: start the SoftAP captive portal.
  *
- *  Needed because app_wifi_prov_get_ap_list() reports nothing while the config
- *  AP is down, which leaves the on-device picker empty. Non-blocking; returns
- *  ESP_OK when the config AP is (now) active. */
+ *  The on-screen picker no longer needs this. It exists for the one case the
+ *  screen cannot cover: a device that has never been provisioned and whose
+ *  on-screen attempts all failed. The library stops the station when the AP
+ *  starts, so the connection drops by design and this must never run on a
+ *  normal network change. Non-blocking; ESP_OK when the AP is (now) active. */
 esp_err_t app_wifi_prov_start_config_ap(void);
+
+/** Scan for access points without touching the current connection.
+ *
+ *  Runs entirely in station mode: no SoftAP, no disconnect. The radio leaves the
+ *  serving channel for a moment while sweeping, so callers should avoid this
+ *  while audio is streaming. Blocking for up to @p timeout_ms; call off the UI
+ *  task. Results are cached for app_wifi_prov_get_ap_list().
+ *
+ *  @return ESP_OK when a scan completed (possibly with zero results),
+ *          ESP_ERR_TIMEOUT when the driver did not finish in time. */
+esp_err_t app_wifi_prov_scan(uint32_t timeout_ms);
 
 /** SSID of the network the station targets, or empty when none is saved.
  *  This is the configured target, not proof of a live association; use
@@ -91,12 +102,13 @@ esp_err_t app_wifi_prov_get_mac(char *out, size_t out_len);
  *  returns an error when the MAC is unavailable. Needs out_len >= 13 bytes. */
 esp_err_t app_wifi_prov_format_ap_ssid(char *out, size_t out_len);
 
-/** Snapshot of the current AP scan, filtered and sorted strongest-first.
+/** Snapshot of the last scan, filtered and sorted strongest-first.
  *
- * Reads the scan results that the config AP already refreshes every 10 s
- * (APSTA mode), so this never triggers a scan itself and never contends for
- * the driver lock. Duplicate SSIDs are collapsed to their strongest BSS, and
- * hidden (empty-SSID) networks are dropped.
+ * Reads the cache filled by app_wifi_prov_scan(); it never triggers a scan, so
+ * it is cheap enough to poll. Duplicate SSIDs are collapsed to their strongest
+ * BSS, and hidden (empty-SSID) networks are dropped. Empty until the first scan
+ * completes, and while the fallback config AP is running the scan cache is not
+ * used -- the portal's own list is.
  *
  * @param out      Destination array; may be NULL when @p cap is 0.
  * @param cap      Capacity of @p out in entries.

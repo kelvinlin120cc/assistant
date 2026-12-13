@@ -175,7 +175,6 @@
       "y": 0,
       "w": 480,
       "h": 480,
-      "hidden": true,
       "bind": "pw_page_visible",
       "bind_target": "visible"
     },
