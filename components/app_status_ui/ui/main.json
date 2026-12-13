@@ -410,7 +410,7 @@
       "type": "label",
       "parent": 27,
       "x": 0,
-      "y": 40,
+      "y": 62,
       "w": 384,
       "h": 48,
       "text": "激活成功",
@@ -423,26 +423,13 @@
       "type": "label",
       "parent": 27,
       "x": 0,
-      "y": 96,
+      "y": 118,
       "w": 384,
       "h": 22,
       "text": "已绑定小智平台账号",
       "font": "fonts/NotoSansSC-Regular-subset.ttf",
       "font_size": 15,
       "fg_color": "#2F6B4F",
-      "text_align": "center"
-    },
-    {
-      "type": "label",
-      "parent": 27,
-      "x": 0,
-      "y": 124,
-      "w": 384,
-      "h": 44,
-      "text": "可以直接点击话筒开始对话",
-      "font": "fonts/NotoSansSC-Regular-subset.ttf",
-      "font_size": 15,
-      "fg_color": "#6C6C66",
       "text_align": "center"
     },
     {
@@ -459,7 +446,7 @@
     },
     {
       "type": "label",
-      "parent": 31,
+      "parent": 30,
       "x": 0,
       "y": 34,
       "w": 384,
@@ -472,7 +459,7 @@
     },
     {
       "type": "label",
-      "parent": 31,
+      "parent": 30,
       "x": 0,
       "y": 90,
       "w": 384,
@@ -485,7 +472,7 @@
     },
     {
       "type": "label",
-      "parent": 31,
+      "parent": 30,
       "x": 0,
       "y": 118,
       "w": 384,
@@ -498,7 +485,7 @@
     },
     {
       "type": "button",
-      "parent": 31,
+      "parent": 30,
       "name": "retry",
       "x": 122,
       "y": 152,
@@ -536,7 +523,7 @@
     },
     {
       "type": "label",
-      "parent": 36,
+      "parent": 35,
       "x": 0,
       "y": 40,
       "w": 384,
@@ -549,7 +536,7 @@
     },
     {
       "type": "label",
-      "parent": 36,
+      "parent": 35,
       "x": 0,
       "y": 96,
       "w": 384,
@@ -562,7 +549,7 @@
     },
     {
       "type": "label",
-      "parent": 36,
+      "parent": 35,
       "x": 0,
       "y": 124,
       "w": 384,
