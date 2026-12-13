@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include <stdbool.h>
@@ -38,6 +38,7 @@ typedef enum {
     APP_XZ_EVT_MQTT_DISCONNECTED,
     APP_XZ_EVT_CHANNEL_OPEN,     /**< UDP audio channel ready; server params known. */
     APP_XZ_EVT_CHANNEL_CLOSED,   /**< Audio channel closed (server goodbye or local). */
+    APP_XZ_EVT_TTS_STOP,         /**< The server finished speaking; the turn is over. */
 } app_xiaozhi_event_t;
 
 typedef void (*app_xiaozhi_cb_t)(app_xiaozhi_event_t event,
@@ -157,6 +158,13 @@ esp_err_t app_xiaozhi_audio_listen_start(void);
 
 /** Tell the server the utterance ended. */
 esp_err_t app_xiaozhi_audio_listen_stop(void);
+
+/** Abort the current turn and drop whatever the server is still sending.
+ *
+ *  Sent when the user taps the microphone again while a turn is running; the
+ *  reply is the server's own stop, so the caller only has to stop its own
+ *  uplink and reset the UI. */
+esp_err_t app_xiaozhi_audio_abort(void);
 
 #ifdef __cplusplus
 }

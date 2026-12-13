@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,9 +46,9 @@ esp_err_t app_status_ui_create(esp_gsp_handle_t ui, app_status_ui_handle_t *out)
         return ESP_FAIL;
     }
     *out = h;
-    /* Start on the avatar page: the JSON ships the activation page hidden, and
-     * this makes the bind state match it before any code arrives. */
-    (void)app_status_ui_set_activation_mode(h, false);
+    /* Start on the home page: the JSON ships the settings page hidden, and this
+     * makes the bind state match it before any code arrives. */
+    (void)app_status_ui_show_page(h, APP_STATUS_PAGE_HOME);
     return ESP_OK;
 }
 
@@ -73,25 +73,55 @@ bool app_status_ui_is_change_wifi_event(const esp_gsp_event_t *event) {
            gsp_assistant_status_event_is_on_change_wifi(event);
 }
 
-esp_err_t app_status_ui_set_activation_mode(app_status_ui_handle_t h, bool activation) {
+bool app_status_ui_is_settings_event(const esp_gsp_event_t *event) {
+    return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
+           gsp_assistant_status_event_is_on_settings(event);
+}
+
+bool app_status_ui_is_back_event(const esp_gsp_event_t *event) {
+    return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
+           gsp_assistant_status_event_is_on_back(event);
+}
+
+bool app_status_ui_is_mic_event(const esp_gsp_event_t *event) {
+    return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
+           gsp_assistant_status_event_is_on_mic(event);
+}
+
+esp_err_t app_status_ui_show_page(app_status_ui_handle_t h, app_status_page_t page) {
     if (!h) {
         return ESP_ERR_INVALID_ARG;
     }
     /* Both pages are full-screen containers whose visibility is a bind, so the
      * render task applies them in order rather than the caller switching
      * scenes. Showing one hides the other. */
-    const esp_gsp_err_t main_page = esp_gsp_set_visible(
-        h->ui, GSP_ASSISTANT_STATUS_BIND_MAIN_PAGE_VISIBLE, !activation);
-    const esp_gsp_err_t code_page = esp_gsp_set_visible(
-        h->ui, GSP_ASSISTANT_STATUS_BIND_ACTIVATION_PAGE_VISIBLE, activation);
-    if (main_page != ESP_GSP_OK || code_page != ESP_GSP_OK) {
-        ESP_LOGE(TAG, "activation mode %d failed: 0x%X/0x%X", (int)activation,
-                 (unsigned)main_page, (unsigned)code_page);
+    const bool settings = page == APP_STATUS_PAGE_SETTINGS;
+    const esp_gsp_err_t home =
+        esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_HOME_PAGE_VISIBLE, !settings);
+    const esp_gsp_err_t config = esp_gsp_set_visible(
+        h->ui, GSP_ASSISTANT_STATUS_BIND_SETTINGS_PAGE_VISIBLE, settings);
+    if (home != ESP_GSP_OK || config != ESP_GSP_OK) {
+        ESP_LOGE(TAG, "show_page(%d) failed: 0x%X/0x%X", (int)page, (unsigned)home,
+                 (unsigned)config);
         return ESP_FAIL;
     }
     return ESP_OK;
 }
 
+esp_err_t app_status_ui_set_mic_active(app_status_ui_handle_t h, bool active) {
+    if (!h) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* The active icon is a second image on the same spot rather than a runtime
+     * image update: two compiled sprites cost 8 KB and switch instantly. */
+    const esp_gsp_err_t err = esp_gsp_set_visible(
+        h->ui, GSP_ASSISTANT_STATUS_BIND_MIC_ACTIVE_VISIBLE, active);
+    if (err != ESP_GSP_OK) {
+        ESP_LOGE(TAG, "set_visible(mic_active,%d) failed: 0x%X", (int)active, (unsigned)err);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
 
 esp_err_t app_status_ui_set_code(app_status_ui_handle_t h, const char *six_digits) {
     if (!h || !six_digits) {

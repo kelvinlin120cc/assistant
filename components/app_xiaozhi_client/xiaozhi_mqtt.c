@@ -229,6 +229,15 @@ static void handle_message(const char *json, size_t len) {
         ESP_LOGW(TAG, "server said goodbye; closing the audio channel");
         xiaozhi_udp_close();
         xiaozhi_emit(APP_XZ_EVT_CHANNEL_CLOSED, NULL, 0);
+    } else if (strcmp(name, "tts") == 0) {
+        /* The reply's end of speech is what finishes a turn: the UI has to know
+         * so the microphone icon can go idle again. */
+        cJSON *state = cJSON_GetObjectItem(root, "state");
+        const char *value = cJSON_IsString(state) ? state->valuestring : "";
+        ESP_LOGI(TAG, "server tts state=%s", value);
+        if (strcmp(value, "stop") == 0) {
+            xiaozhi_emit(APP_XZ_EVT_TTS_STOP, NULL, 0);
+        }
     } else {
         ESP_LOGI(TAG, "server message type=%s", name);
     }
@@ -434,4 +443,9 @@ esp_err_t app_xiaozhi_audio_listen_start(void) {
 
 esp_err_t app_xiaozhi_audio_listen_stop(void) {
     return send_session_command("listen", "stop");
+}
+
+esp_err_t app_xiaozhi_audio_abort(void) {
+    /* "abort" carries no state field; the reference protocol sends it bare. */
+    return send_session_command("abort", NULL);
 }

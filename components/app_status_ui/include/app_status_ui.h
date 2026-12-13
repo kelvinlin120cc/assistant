@@ -10,8 +10,10 @@
 extern "C" {
 #endif
 
-/** Minimal protocol-status UI (not an avatar). Shows connection phase and the
- *  six-digit activation code. Ownership of `ui` stays with the caller. */
+/** Status scene: a home screen with the digital human and the two controls the
+ *  product needs, plus a settings page behind the gear icon. Device code and
+ *  Wi-Fi details live on the settings page so the home screen stays clean.
+ *  Ownership of `ui` stays with the caller. */
 typedef struct app_status_ui *app_status_ui_handle_t;
 
 /** Open this component's compiled GSP bundle. Fills out_config on success.
@@ -20,33 +22,43 @@ esp_err_t app_status_ui_open_bundle(esp_gsp_config_t *out_config);
 
 esp_err_t app_status_ui_create(esp_gsp_handle_t ui, app_status_ui_handle_t *out);
 
-/** Set the status line, e.g. "Provisioning", "Waiting for binding". */
+/** Which page of the status scene is showing. */
+typedef enum {
+    APP_STATUS_PAGE_HOME = 0,   /**< Avatar with the settings and microphone controls. */
+    APP_STATUS_PAGE_SETTINGS,   /**< Wi-Fi status, device code, CHANGE WIFI. */
+} app_status_page_t;
+
+/** Show the home page or the settings page. Called on the UI loop. */
+esp_err_t app_status_ui_show_page(app_status_ui_handle_t h, app_status_page_t page);
+
+/** Set the status line shown on the settings page, e.g. "Waiting for binding". */
 esp_err_t app_status_ui_set_status(app_status_ui_handle_t h, const char *text);
 
-/** Set the dedicated Wi-Fi line, e.g. "Wi-Fi HiWiFi", "Wi-Fi off".
+/** Set the Wi-Fi line shown on the settings page, e.g. "Wi-Fi HiWiFi", "Wi-Fi off".
  *
  *  Kept separate from the status line so a later stage (OTA, WebSocket) cannot
  *  overwrite the connectivity information and make the user think provisioning
  *  failed. */
 esp_err_t app_status_ui_set_wifi(app_status_ui_handle_t h, const char *text);
 
-/** Set the six-digit code; pass "" to clear. Must be called on the UI loop. */
+/** Set the six-digit code shown on the settings page; pass "" to clear. */
 esp_err_t app_status_ui_set_code(app_status_ui_handle_t h, const char *six_digits);
 
-/** Choose between the avatar page and the activation page.
+/** Reflect whether a conversation is running by swapping the microphone icon.
  *
- *  The activation page shows the six-digit code large, because until the device
- *  is bound nothing else on screen matters; the avatar page shows the digital
- *  human with the status and Wi-Fi lines beneath it. Both pages share the
- *  CHANGE WIFI control. Must be called on the UI loop (render task). */
-esp_err_t app_status_ui_set_activation_mode(app_status_ui_handle_t h, bool activation);
+ *  The icon is the only feedback on the home page: idle is a neutral disc, active
+ *  the accent colour, so a tap that started listening is visible immediately. */
+esp_err_t app_status_ui_set_mic_active(app_status_ui_handle_t h, bool active);
 
-/** True when @p event is the status page's CHANGE WIFI tap.
+/** Event predicates for the composition root's single GSP callback.
  *
- *  A GSP instance has one application event callback, so the composition root
- *  registers it once and routes: this predicate claims the button, everything
- *  else goes to the Wi-Fi picker. */
+ *  A GSP instance exposes one application event callback, so `main` registers it
+ *  once and routes: these claim their control, everything else goes to the Wi-Fi
+ *  picker. */
 bool app_status_ui_is_change_wifi_event(const esp_gsp_event_t *event);
+bool app_status_ui_is_settings_event(const esp_gsp_event_t *event);
+bool app_status_ui_is_back_event(const esp_gsp_event_t *event);
+bool app_status_ui_is_mic_event(const esp_gsp_event_t *event);
 
 void app_status_ui_destroy(app_status_ui_handle_t *h);
 

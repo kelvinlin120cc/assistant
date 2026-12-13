@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,7 +101,7 @@ static struct {
 /** Run the codec probe matrix at boot instead of the normal flow. */
 #define APP_AUDIO_PROBE 0
 #define APP_AUDIO_ENABLE 1
-#define APP_AUDIO_UPLINK_AUTOSTART 1
+#define APP_AUDIO_UPLINK_AUTOSTART 0
 /** Picker housekeeping period. Short so a CHANGE WIFI tap is serviced quickly;
  *  the AP snapshot itself is refreshed every APP_AP_REFRESH_TICKS of these. */
 #define APP_PICKER_TICK_MS 500
@@ -136,6 +136,19 @@ static volatile bool s_awaiting_binding;
  *  wifi_picker_task. Both the API call and the page switch are only safe off
  *  the render task. */
 static volatile bool s_change_wifi_pending;
+
+/** UI requests recorded on the render task and applied by the picker task.
+ *  The GSP callback runs on the render task, so it may only set flags. */
+static volatile bool s_settings_pending;
+static volatile bool s_back_pending;
+static volatile bool s_mic_pending;
+
+/** Set once the first frame has run and the opening page has been applied. */
+static bool s_ui_page_ready;
+
+/** True from the microphone tap until the turn ends or is interrupted.
+ *  The uplink task watches it so a second tap can stop the stream promptly. */
+static volatile bool s_conversation_active;
 /** True once the user asked to change networks on a running device, so the
  *  connect result knows to reboot into a clean bring-up. */
 static bool s_reprovisioning;
@@ -255,6 +268,94 @@ static void request_change_network(void) {
     show_wifi_scene();
 }
 
+/** Open the settings page from the gear icon.
+ *
+ *  With no network configured there is nothing to configure: the gear goes
+ *  straight to the network picker instead of a settings page that would only
+ *  report "Wi-Fi off". */
+static void open_settings(void) {
+    if (application.status_ui == NULL) {
+        return;
+    }
+    if (!app_wifi_prov_is_connected()) {
+        ESP_LOGI(TAG, "settings tapped without Wi-Fi; opening the network picker");
+        request_change_network();
+        return;
+    }
+    (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_SETTINGS);
+}
+
+/** Leave the settings page for the home screen. */
+static void close_settings(void) {
+    if (application.status_ui != NULL) {
+        (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
+    }
+}
+
+#if APP_AUDIO_ENABLE
+/** Start one turn: the microphone icon turns active and the uplink task runs. */
+static void start_conversation(void) {
+    if (s_conversation_active) {
+        return;
+    }
+    if (!app_xiaozhi_audio_is_open()) {
+        /* The channel opens a few seconds after boot; a tap before that would
+         * only produce a failed listen request, so stay idle and say why. */
+        ESP_LOGW(TAG, "microphone tapped before the audio channel is open");
+        set_state(APP_AS_WIFI_READY, "Connecting...");
+        return;
+    }
+    s_conversation_active = true;
+    if (application.status_ui != NULL) {
+        (void)app_status_ui_set_mic_active(application.status_ui, true);
+    }
+    if (xTaskCreatePinnedToCoreWithCaps(audio_uplink_task, "audio_up",
+                                        APP_AUDIO_TASK_STACK, NULL,
+                                        APP_AUDIO_TASK_PRIO, NULL, APP_AUDIO_CORE,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGE(TAG, "audio_up task creation failed");
+        s_conversation_active = false;
+        if (application.status_ui != NULL) {
+            (void)app_status_ui_set_mic_active(application.status_ui, false);
+        }
+        set_state(APP_AS_ERROR, "Mic unavailable");
+    }
+}
+
+/** End the turn. @p interrupt also tells the server to drop the reply. */
+static void stop_conversation(bool interrupt) {
+    const bool was_active = s_conversation_active;
+    s_conversation_active = false;
+    if (application.status_ui != NULL) {
+        (void)app_status_ui_set_mic_active(application.status_ui, false);
+    }
+    if (interrupt && was_active) {
+        ESP_LOGI(TAG, "conversation interrupted by the microphone");
+        (void)app_xiaozhi_audio_abort();
+        /* Drop whatever the reply had already queued: the user asked for quiet.
+         * The frames are PSRAM blocks, so release them rather than leak. */
+        if (s_play_queue != NULL) {
+            audio_frame_t *pending = NULL;
+            while (xQueueReceive(s_play_queue, &pending, 0) == pdTRUE) {
+                heap_caps_free(pending);
+            }
+        }
+    }
+    if (was_active) {
+        set_state(APP_AS_ONLINE_IDLE, "Ready");
+    }
+}
+
+/** The microphone icon is a toggle: start a turn, or stop the running one. */
+static void toggle_conversation(void) {
+    if (s_conversation_active) {
+        stop_conversation(true);
+    } else {
+        start_conversation();
+    }
+}
+#endif  /* APP_AUDIO_ENABLE */
+
 /** The single GSP application callback.
  *
  *  A GSP instance exposes one application event callback, and both scenes need
@@ -267,6 +368,18 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
     (void)ctx;
     if (app_status_ui_is_change_wifi_event(event)) {
         s_change_wifi_pending = true;
+        return;
+    }
+    if (app_status_ui_is_settings_event(event)) {
+        s_settings_pending = true;
+        return;
+    }
+    if (app_status_ui_is_back_event(event)) {
+        s_back_pending = true;
+        return;
+    }
+    if (app_status_ui_is_mic_event(event)) {
+        s_mic_pending = true;
         return;
     }
     app_wifi_ui_handle_gsp_event(application.wifi_ui, event);
@@ -369,10 +482,31 @@ static void wifi_picker_task(void *arg) {
     (void)arg;
     uint32_t ticks = 0;
     for (;;) {
+        if (!s_ui_page_ready && application.status_ui != NULL) {
+            s_ui_page_ready = true;
+            /* Both pages compile visible; the first frame has to run before the
+             * visibility binds take effect, so the opening page is applied here
+             * rather than in app_main where the request would be dropped. */
+            (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
+        }
         if (s_change_wifi_pending) {
             s_change_wifi_pending = false;
             request_change_network();
         }
+        if (s_settings_pending) {
+            s_settings_pending = false;
+            open_settings();
+        }
+        if (s_back_pending) {
+            s_back_pending = false;
+            close_settings();
+        }
+#if APP_AUDIO_ENABLE
+        if (s_mic_pending) {
+            s_mic_pending = false;
+            toggle_conversation();
+        }
+#endif
         if (s_picker_back_pending) {
             s_picker_back_pending = false;
             cancel_network_change();
@@ -532,7 +666,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
              * fallback glyph as a lone question mark. */
             if (application.status_ui != NULL) {
                 app_status_ui_set_code(application.status_ui, "------");
-                app_status_ui_set_activation_mode(application.status_ui, false);
+                app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
             }
             break;
         case APP_XZ_EVT_ACTIVATION_CODE:
@@ -543,7 +677,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                     app_status_ui_set_code(application.status_ui, code);
                     /* Nothing else matters until the code is entered, so the
                      * avatar page gives way to the code page. */
-                    app_status_ui_set_activation_mode(application.status_ui, true);
+                    app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_SETTINGS);
                 }
                 s_awaiting_binding = true;
                 set_state(APP_AS_ACTIVATING, "Waiting for binding");
@@ -556,7 +690,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                 // The code has been redeemed; leaving six digits on screen
                 // invites a second, rejected entry.
                 app_status_ui_set_code(application.status_ui, "------");
-                app_status_ui_set_activation_mode(application.status_ui, false);
+                app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
             }
             set_state(APP_AS_WIFI_READY, "Bound");
             ESP_LOGI(TAG, "device bound to the account");
@@ -639,6 +773,13 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
         case APP_XZ_EVT_CHANNEL_CLOSED:
             set_status("Channel closed");
             break;
+#if APP_AUDIO_ENABLE
+        case APP_XZ_EVT_TTS_STOP:
+            /* The reply finished: the turn is over, so the microphone icon goes
+             * back to idle without waiting for another tap. */
+            stop_conversation(false);
+            break;
+#endif
         case APP_XZ_EVT_WS_AUDIO: {
             /* Decrypted Opus frame from the transport: hand it to the playback
              * task instead of decoding inside the receive callback. */
@@ -794,6 +935,15 @@ static void audio_uplink_task(void *arg) {
     }
     int sent = 0;
     for (int i = 0; i < APP_UPLINK_FRAMES; ++i) {
+        /* The microphone icon is also the stop button: when the user taps it
+         * mid-turn this flag drops and the loop unwinds without sending a
+         * listen-stop, because the caller already aborted the turn. */
+        if (!s_conversation_active) {
+            ESP_LOGI(TAG, "uplink interrupted after %d frames", sent);
+            heap_caps_free(frame);
+            vTaskDelete(NULL);
+            return;
+        }
         const bool trace = (i % 5) == 0;
         size_t len = 0;
         const esp_err_t cap = app_audio_bridge_capture_opus(frame, APP_AUDIO_FRAME_MAX, &len);
@@ -814,6 +964,10 @@ static void audio_uplink_task(void *arg) {
     }
     heap_caps_free(frame);
 
+    if (!s_conversation_active) {
+        vTaskDelete(NULL);
+        return;
+    }
     (void)app_xiaozhi_audio_listen_stop();
     char line[40];
     snprintf(line, sizeof(line), "Sent %d frames", sent);
