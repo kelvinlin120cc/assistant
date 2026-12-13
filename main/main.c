@@ -922,17 +922,18 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             set_status("MQTT reconnecting");
             break;
         case APP_XZ_EVT_WS_TEXT: {
-            /* Stage S1: prove the server's text reaches the screen. The full
-             * text stays in the log; the label gets a bounded prefix. */
+            /* The server's ordinary text frames (hello, stt, tts ...) carry no
+             * activation information. A previous version treated any of them as
+             * "code fetch failed", which overwrote the correct state as soon as
+             * the first reply arrived: an already-bound device showed 获取失败.
+             * Only the OTA query decides activation; see APP_XZ_EVT_OTA_OK /
+             * OTA_FAIL and activation_retry_task(). */
             char line[40];
             const int keep = (data != NULL && len > 0)
                                  ? (int)(len > 26 ? 26 : len) : 0;
             snprintf(line, sizeof(line), "RX: %.*s", keep,
                      (data != NULL) ? data : "");
             set_status(line);
-            if (s_activation_code[0] == '\0') {
-                apply_activation(APP_STATUS_ACT_FAILED, NULL);
-            }
             break;
         }
         case APP_XZ_EVT_CHANNEL_OPEN: {
