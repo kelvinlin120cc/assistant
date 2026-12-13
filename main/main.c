@@ -55,13 +55,19 @@ static struct {
 #define ACTIVATE_POLL_DELAY_MS 5000
 /** Loopback iterations between failure logs: 5 ms per frame, so ~5 s. */
 #define APP_LOOPBACK_LOG_EVERY 1000U
-/** Largest Opus frame the transport carries (RFC 6716). */
-#define APP_AUDIO_FRAME_MAX 1275
+/** Largest Opus packet the transport carries: a 60 ms packet is three frames of
+ *  at most 1275 bytes (RFC 6716). */
+#define APP_AUDIO_FRAME_MAX (3 * 1275)
 /** Frames in the first uplink utterance: 33 x 60 ms is about two seconds. */
-#define APP_UPLINK_FRAMES 33
+#define APP_UPLINK_FRAMES 100
 /** Audio tasks must sit BELOW the GSP render task (priority 4): at priority 5
  *  they preempted it, the TE present queue could not be serviced and the panel
  *  reported "spi transmit (queue) color failed". */
+/** Audio task stack. The Opus encoder is stack-hungry: celt_encode_with_ec
+ *  needs kilobytes on top of esp_opus_enc_process. With 6144 bytes the task
+ *  overflowed its stack and faulted on a store inside the encoder (retained
+ *  core dumps, at 16/24 kHz and 20/60 ms alike). */
+#define APP_AUDIO_TASK_STACK 16384
 #define APP_AUDIO_TASK_PRIO 3
 /** Core for the audio tasks. Pinned away from the default so the display/
  *  present pipeline on the other core is not competing with Opus work. */
@@ -74,6 +80,19 @@ static struct {
  *  so the SPI color transfers fail with ESP_ERR_NO_MEM and the display stalls.
  *  The audio path itself is ready; the trigger returns once a "talk" control
  *  exists and the display path has headroom. */
+/** Master switch for the audio bridge.
+ *
+ *  0 stops the bridge from initialising at channel open. The bundled Opus codec
+ *  faults on this target: retained core dumps show store access faults inside
+ *  clt_mdct_forward_c / celt_encode_with_ec (mtval=0, a 0xa5a5a5a5 stack pattern
+ *  in the unwind), independent of sample rate (16/24 kHz), frame duration
+ *  (20/60 ms), output buffer size (775/1275/3825) and task stack (6/16 KiB),
+ *  and with esp_audio_codec 2.5.0 and 2.7.0 alike. Until that is resolved the
+ *  device must not touch it, or every boot resets within seconds.
+ *
+ *  The cloud session itself is unaffected: MQTT control, the MCP handshake and
+ *  the encrypted UDP channel all work with this off. */
+#define APP_AUDIO_ENABLE 0
 #define APP_AUDIO_UPLINK_AUTOSTART 0
 /** Picker housekeeping period. Short so a CHANGE WIFI tap is serviced quickly;
  *  the AP snapshot itself is refreshed every APP_AP_REFRESH_TICKS of these. */
@@ -557,19 +576,30 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
             set_state(APP_AS_ONLINE_IDLE, "Channel ready");
-            if (app_audio_bridge_init(rate) != ESP_OK) {
+#if APP_AUDIO_ENABLE
+            /* Encode at the rate the hello requested; only playback follows the
+             * server's rate. */
+            if (app_audio_bridge_init(APP_XIAOZHI_SAMPLE_RATE, rate) != ESP_OK) {
                 set_state(APP_AS_ERROR, "Audio init failed");
                 break;
             }
+#else
+            (void)rate;
+#endif
             ESP_LOGI(TAG, "heap after audio init: internal free=%u largest=%u",
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+#if APP_AUDIO_ENABLE
             if (s_play_queue != NULL) {
-                xTaskCreatePinnedToCore(audio_playback_task, "audio_play", 6144, NULL, APP_AUDIO_TASK_PRIO, NULL, APP_AUDIO_CORE);
+                xTaskCreatePinnedToCore(audio_playback_task, "audio_play", APP_AUDIO_TASK_STACK, NULL, APP_AUDIO_TASK_PRIO, NULL, APP_AUDIO_CORE);
+                /* Prove the codec before the microphone and the transport are
+                 * involved; a crash after this point is not the encoder's. */
+                (void)app_audio_bridge_selftest_encode();
 #if APP_AUDIO_UPLINK_AUTOSTART
-                xTaskCreatePinnedToCore(audio_uplink_task, "audio_up", 6144, NULL, APP_AUDIO_TASK_PRIO, NULL, APP_AUDIO_CORE);
+                xTaskCreatePinnedToCore(audio_uplink_task, "audio_up", APP_AUDIO_TASK_STACK, NULL, APP_AUDIO_TASK_PRIO, NULL, APP_AUDIO_CORE);
 #endif
             }
+#endif
             break;
         }
         case APP_XZ_EVT_CHANNEL_CLOSED:
@@ -681,6 +711,7 @@ static void on_wifi_event(app_wifi_prov_event_t event, const char *data, void *c
     }
 }
 
+#if APP_AUDIO_ENABLE
 /** Downlink: decode and play frames the transport delivered.
  *
  *  Runs here rather than in the transport callback because playing blocks for
@@ -761,6 +792,7 @@ static void audio_uplink_task(void *arg) {
     set_state(APP_AS_THINKING, line);
     vTaskDelete(NULL);
 }
+#endif  /* APP_AUDIO_ENABLE */
 
 static void assistant_task(void *arg) {
     (void)arg;

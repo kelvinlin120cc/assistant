@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include <stdbool.h>
@@ -17,7 +17,7 @@ extern "C" {
 #define APP_XIAOZHI_AUDIO_FORMAT   "opus"
 #define APP_XIAOZHI_SAMPLE_RATE    16000
 #define APP_XIAOZHI_CHANNELS       1
-#define APP_XIAOZHI_FRAME_DURATION 60
+#define APP_XIAOZHI_FRAME_DURATION 20
 /** Server-hello wait timeout; v2.6.0 websocket_protocol.cc uses pdMS_TO_TICKS(10000). */
 #define APP_XIAOZHI_HELLO_TIMEOUT_MS 10000
 

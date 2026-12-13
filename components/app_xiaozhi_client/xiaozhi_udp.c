@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 //
 // Encrypted UDP audio channel.
 //
@@ -35,8 +35,10 @@
 static const char *TAG = "xiaozhi_udp";
 
 #define UDP_HEADER_SIZE 16
-/** One Opus frame plus the header; RFC 6716 caps a frame at 1275 bytes. */
-#define UDP_PACKET_MAX (UDP_HEADER_SIZE + 1275)
+/** Opus payload capacity of one datagram. A 60 ms packet holds three frames of
+ *  at most 1275 bytes each, so a single-frame limit would truncate it. */
+#define UDP_OPUS_MAX (3 * 1275)
+#define UDP_PACKET_MAX (UDP_HEADER_SIZE + UDP_OPUS_MAX)
 /** Receive task stack; it decrypts one datagram at a time. */
 #define UDP_RX_STACK 4096
 
@@ -177,7 +179,7 @@ esp_err_t xiaozhi_udp_open(const char *host, int port, const uint8_t *key,
 }
 
 int xiaozhi_udp_send_audio(const uint8_t *opus, size_t len) {
-    if (!s_udp.open || opus == NULL || len == 0 || len > 1275) {
+    if (!s_udp.open || opus == NULL || len == 0 || len > UDP_OPUS_MAX) {
         return -1;
     }
     static uint8_t packet[UDP_PACKET_MAX];

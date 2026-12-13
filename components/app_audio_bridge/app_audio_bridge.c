@@ -31,10 +31,29 @@ static const char *TAG = "app_audio_bridge";
 /* Opus uplink format: 16 kHz / mono / 60 ms (v2.6.0 audio_params). */
 #define OPUS_RATE_DEFAULT 16000U
 #define OPUS_CHANNELS 1
-/** Maximum size of one Opus packet (RFC 6716); the encoder refuses a smaller
- *  output buffer than the frame needs. */
+/** Maximum size of one Opus *frame* (RFC 6716).
+ *
+ *  A 60 ms packet is not one frame: the encoder assembles it with
+ *  encode_multiframe_packet() from FRAME_MS/20 sub-frames, and each of those can
+ *  reach the per-frame maximum. A 1275-byte buffer passed the encoder's size
+ *  check (it compares against the single-frame size, 775) and was then written
+ *  past: the retained core dump shows a store fault inside
+ *  celt_encode_with_ec with 1275 in a register. Reserve the whole packet. */
 #define OPUS_MAX_FRAME_BYTES 1275U
-#define FRAME_MS      60
+#define OPUS_FRAMES_PER_PACKET (ENCODE_FRAME_MS / 20U)
+#define OPUS_MAX_PACKET_BYTES (OPUS_MAX_FRAME_BYTES * OPUS_FRAMES_PER_PACKET)
+/* Frame durations.
+ *
+ * The uplink uses 20 ms because this build's Opus encoder faults inside its
+ * 60 ms path: the retained core dump shows a store access fault in
+ * celt_encode_with_ec reached through encode_multiframe_packet, at both 16 kHz
+ * and 24 kHz, whatever output buffer size it is given. 20 ms is a native Opus
+ * duration and stays on the single-frame path.
+ *
+ * The downlink keeps the server's 60 ms frames, which is what its hello
+ * advertises and what the decoder is configured for. */
+#define ENCODE_FRAME_MS 20U
+#define PLAY_FRAME_MS   60U
 
 /* Frame geometry is derived by app_audio_geometry, which has a host test that
  * pins the exact values (960 samples, 11520-byte stereo block, factor 3). The
@@ -59,9 +78,12 @@ typedef struct {
     /** Counts microphone read failures so the loopback can report them
      *  periodically instead of on every 5 ms iteration. */
     uint32_t read_failures;
-    /** Opus sample rate for this session; the server may choose one other
-     *  than the requested default. */
+    /** Opus sample rate of the microphone -> uplink path. */
     uint32_t opus_rate;
+    /** Opus sample rate of the downlink path (the server's choice). */
+    uint32_t play_rate;
+    /** Samples per 60 ms downlink frame at play_rate. */
+    uint32_t play_samples;
 
     uint8_t *hw_in;        /* IO_CHUNK_BYTES */
     uint8_t *mono48k;      /* HW_SAMPLES * 2 */
@@ -85,19 +107,26 @@ static esp_err_t codec_ret(int ret, const char *op) {
     return ESP_FAIL;
 }
 
-esp_err_t app_audio_bridge_init(uint32_t opus_rate) {
+esp_err_t app_audio_bridge_init(uint32_t encode_rate, uint32_t play_rate) {
     if (s_bridge.initialized) {
         return ESP_OK;
     }
     memset(&s_bridge, 0, sizeof(s_bridge));
-    /* Set the rate AFTER the reset: assigning it before memset() cleared it and
-     * the geometry check saw opus=0. */
-    s_bridge.opus_rate = (opus_rate == 0) ? OPUS_RATE_DEFAULT : opus_rate;
+    /* Set the rates AFTER the reset: assigning them before memset() cleared
+     * them, and the geometry check then saw opus=0. */
+    s_bridge.opus_rate = (encode_rate == 0) ? OPUS_RATE_DEFAULT : encode_rate;
+    s_bridge.play_rate = (play_rate == 0) ? s_bridge.opus_rate : play_rate;
+    s_bridge.play_samples = s_bridge.play_rate * PLAY_FRAME_MS / 1000;
+    if (s_bridge.play_samples == 0 || (HW_RATE % s_bridge.play_rate) != 0) {
+        ESP_LOGE(TAG, "playback rate %u does not divide the hardware rate %u",
+                 (unsigned)s_bridge.play_rate, (unsigned)HW_RATE);
+        return ESP_ERR_INVALID_ARG;
+    }
     if (!app_audio_geometry_for(&s_fmt, HW_RATE, HW_BITS, HW_CHANNELS, s_bridge.opus_rate,
-                                FRAME_MS)) {
+                                ENCODE_FRAME_MS)) {
         ESP_LOGE(TAG, "unsupported audio geometry: hw=%u/%ubit/%uch opus=%u/%ums",
                  (unsigned)HW_RATE, (unsigned)HW_BITS, (unsigned)HW_CHANNELS,
-                 (unsigned)s_bridge.opus_rate, (unsigned)FRAME_MS);
+                 (unsigned)s_bridge.opus_rate, (unsigned)ENCODE_FRAME_MS);
         return ESP_ERR_INVALID_ARG;
     }
     s_bridge.stats_lock = xSemaphoreCreateMutex();
@@ -142,7 +171,7 @@ esp_err_t app_audio_bridge_init(uint32_t opus_rate) {
         .perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED,
     };
     esp_ae_rate_cvt_cfg_t up = {
-        .src_rate = s_bridge.opus_rate, .dest_rate = HW_RATE,
+        .src_rate = s_bridge.play_rate, .dest_rate = HW_RATE,
         .channel = 1, .bits_per_sample = 16, .complexity = 1,
         .perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED,
     };
@@ -155,7 +184,7 @@ esp_err_t app_audio_bridge_init(uint32_t opus_rate) {
     enc_cfg.sample_rate = (int)s_bridge.opus_rate;
     enc_cfg.channel = ESP_AUDIO_MONO;
     enc_cfg.bits_per_sample = ESP_AUDIO_BIT16;
-    enc_cfg.frame_duration = ESP_OPUS_ENC_FRAME_DURATION_60_MS;
+    enc_cfg.frame_duration = ESP_OPUS_ENC_FRAME_DURATION_20_MS;
     enc_cfg.application_mode = ESP_OPUS_ENC_APPLICATION_VOIP;
     if (esp_opus_enc_open(&enc_cfg, sizeof(enc_cfg), &s_bridge.opus_enc) != ESP_AUDIO_ERR_OK) {
         ESP_LOGE(TAG, "opus encoder open failed");
@@ -163,7 +192,7 @@ esp_err_t app_audio_bridge_init(uint32_t opus_rate) {
     }
 
     esp_opus_dec_cfg_t dec_cfg = ESP_OPUS_DEC_CONFIG_DEFAULT();
-    dec_cfg.sample_rate = (int)s_bridge.opus_rate;
+    dec_cfg.sample_rate = (int)s_bridge.play_rate;
     dec_cfg.channel = ESP_AUDIO_MONO;
     dec_cfg.frame_duration = ESP_OPUS_DEC_FRAME_DURATION_60_MS;
     if (esp_opus_dec_open(&dec_cfg, sizeof(dec_cfg), &s_bridge.opus_dec) != ESP_AUDIO_ERR_OK) {
@@ -179,15 +208,15 @@ esp_err_t app_audio_bridge_init(uint32_t opus_rate) {
     s_bridge.hw_in = heap_caps_malloc(IO_CHUNK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_bridge.mono48k = heap_caps_malloc(HW_SAMPLES * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_bridge.mono16k = heap_caps_malloc(OPUS_SAMPLES * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    /* The encoder needs room for a whole 60 ms frame: it rejected a 512-byte
-     * buffer with "need larger than 775". Reserve the protocol maximum instead
-     * of the value reported at open time, which was too small. */
-    s_bridge.opus_out_capacity = (out_size > 0 && (uint32_t)out_size > OPUS_MAX_FRAME_BYTES)
+    /* Reserve a whole 60 ms packet, not one sub-frame: the encoder's own size
+     * check only covers the latter. */
+    s_bridge.opus_out_capacity = (out_size > 0 && (uint32_t)out_size > OPUS_MAX_PACKET_BYTES)
                                      ? (uint32_t)out_size
-                                     : OPUS_MAX_FRAME_BYTES;
+                                     : OPUS_MAX_PACKET_BYTES;
     s_bridge.opus_buf = heap_caps_malloc(s_bridge.opus_out_capacity,
                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_bridge.decoded16k = heap_caps_malloc(OPUS_SAMPLES * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_bridge.decoded16k = heap_caps_malloc(s_bridge.play_samples * 2,
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_bridge.mono48k_back = heap_caps_malloc(HW_SAMPLES * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_bridge.stereo_out = heap_caps_malloc(IO_CHUNK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_bridge.hw_in || !s_bridge.mono48k || !s_bridge.mono16k ||
@@ -198,8 +227,9 @@ esp_err_t app_audio_bridge_init(uint32_t opus_rate) {
     }
 
     s_bridge.initialized = true;
-    ESP_LOGI(TAG, "loopback ready: HW=%d/%dbit/%dch -> opus %d/mono/%dms",
-             HW_RATE, HW_BITS, HW_CHANNELS, (int)s_bridge.opus_rate, FRAME_MS);
+    ESP_LOGI(TAG, "bridge ready: HW=%d/%dbit/%dch -> up %u/mono/%dms, down %u/mono/%dms",
+             HW_RATE, HW_BITS, HW_CHANNELS, (unsigned)s_bridge.opus_rate, ENCODE_FRAME_MS,
+             (unsigned)s_bridge.play_rate, PLAY_FRAME_MS);
     return ESP_OK;
 }
 
@@ -222,7 +252,7 @@ esp_err_t app_audio_bridge_capture_opus(uint8_t *out, size_t capacity, size_t *o
      * every successful read look like "read 0 bytes", which is why this whole
      * path reported failure while the microphone was working. */
     int ret = esp_codec_dev_read(s_bridge.mic, s_bridge.hw_in, IO_CHUNK_BYTES);
-    ESP_LOGI(TAG, "capture: read=%d", ret);
+    
     if (ret != ESP_CODEC_DEV_OK) {
         if ((s_bridge.read_failures % 83u) == 0u) {
             ESP_LOGE(TAG, "codec read failed: %d, n=%lu", ret,
@@ -234,7 +264,7 @@ esp_err_t app_audio_bridge_capture_opus(uint8_t *out, size_t capacity, size_t *o
 
     /* 2) Stereo -> mono at 48 kHz. */
     ret = esp_ae_ch_cvt_process(s_bridge.ch_2to1, HW_SAMPLES, s_bridge.hw_in, s_bridge.mono48k);
-    ESP_LOGI(TAG, "capture: ch_cvt=%d", ret);
+    
     if (ret != ESP_AE_ERR_OK) {
         ESP_LOGE(TAG, "ch_cvt 2->1 failed: %d", ret);
         return ESP_FAIL;
@@ -244,7 +274,7 @@ esp_err_t app_audio_bridge_capture_opus(uint8_t *out, size_t capacity, size_t *o
     uint32_t out_samples = OPUS_SAMPLES;
     ret = esp_ae_rate_cvt_process(s_bridge.rate_down, s_bridge.mono48k, HW_SAMPLES,
                                   s_bridge.mono16k, &out_samples);
-    ESP_LOGI(TAG, "capture: rate_cvt=%d out=%u", ret, (unsigned)out_samples);
+    
     if (ret != ESP_AE_ERR_OK || out_samples == 0) {
         ESP_LOGE(TAG, "rate_cvt hw->opus failed: %d out=%u", ret, (unsigned)out_samples);
         return ESP_FAIL;
@@ -262,7 +292,7 @@ esp_err_t app_audio_bridge_capture_opus(uint8_t *out, size_t capacity, size_t *o
         .pts = 0,
     };
     ret = esp_opus_enc_process(s_bridge.opus_enc, &in_frame, &out_frame);
-    ESP_LOGI(TAG, "capture: opus=%d bytes=%u", ret, (unsigned)out_frame.encoded_bytes);
+    
     if (ret != ESP_AUDIO_ERR_OK || out_frame.encoded_bytes == 0) {
         ESP_LOGE(TAG, "opus encode failed: %d", ret);
         return ESP_FAIL;
@@ -304,7 +334,7 @@ esp_err_t app_audio_bridge_play_opus(const uint8_t *data, size_t len) {
     };
     esp_audio_dec_out_frame_t dec_frame = {
         .buffer = s_bridge.decoded16k,
-        .len = OPUS_SAMPLES * 2,
+        .len = s_bridge.play_samples * 2,
         .needed_size = 0,
         .decoded_size = 0,
     };
@@ -318,8 +348,9 @@ esp_err_t app_audio_bridge_play_opus(const uint8_t *data, size_t len) {
     }
 
     uint32_t back_samples = HW_SAMPLES;
-    ret = esp_ae_rate_cvt_process(s_bridge.rate_up, s_bridge.decoded16k, OPUS_SAMPLES,
-                                  s_bridge.mono48k_back, &back_samples);
+    ret = esp_ae_rate_cvt_process(s_bridge.rate_up, s_bridge.decoded16k,
+                                  s_bridge.play_samples, s_bridge.mono48k_back,
+                                  &back_samples);
     if (ret != ESP_AE_ERR_OK || back_samples == 0) {
         ESP_LOGE(TAG, "rate_cvt opus->hw failed: %d out=%u", ret, (unsigned)back_samples);
         return ESP_FAIL;
@@ -347,8 +378,46 @@ esp_err_t app_audio_bridge_play_opus(const uint8_t *data, size_t len) {
     return ESP_OK;
 }
 
-esp_err_t app_audio_bridge_loopback_once(void) {
-    if (!s_bridge.initialized) {
+/** Encode one synthetic frame, bypassing the microphone and the transport. */
+esp_err_t app_audio_bridge_selftest_encode(void) {
+    if (!s_bridge.initialized || s_bridge.opus_enc == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* Two blocks of PCM live in PSRAM: they are only touched by this call. */
+    const uint32_t samples = OPUS_SAMPLES;
+    const size_t pcm_bytes = samples * sizeof(int16_t);
+    int16_t *pcm = heap_caps_malloc(pcm_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *out = heap_caps_malloc(OPUS_MAX_PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (pcm == NULL || out == NULL) {
+        heap_caps_free(pcm);
+        heap_caps_free(out);
+        return ESP_ERR_NO_MEM;
+    }
+    for (uint32_t i = 0; i < samples; ++i) {
+        /* A quiet triangle wave: real samples, no silence shortcut. */
+        const int32_t phase = (int32_t)(i % 40);
+        pcm[i] = (int16_t)((phase < 20 ? phase : 40 - phase) * 100 - 2000);
+    }
+    esp_audio_enc_in_frame_t in_frame = {
+        .buffer = (uint8_t *)pcm,
+        .len = (uint32_t)pcm_bytes,
+    };
+    esp_audio_enc_out_frame_t out_frame = {
+        .buffer = out,
+        .len = OPUS_MAX_PACKET_BYTES,
+        .encoded_bytes = 0,
+        .pts = 0,
+    };
+    const int ret = esp_opus_enc_process(s_bridge.opus_enc, &in_frame, &out_frame);
+    ESP_LOGI(TAG, "encoder selftest: ret=%d in=%u out=%u samples=%u", ret,
+             (unsigned)in_frame.len, (unsigned)out_frame.encoded_bytes,
+             (unsigned)samples);
+    heap_caps_free(pcm);
+    heap_caps_free(out);
+    return (ret == ESP_AUDIO_ERR_OK && out_frame.encoded_bytes > 0) ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t app_audio_bridge_loopback_once(void) {    if (!s_bridge.initialized) {
         return ESP_ERR_INVALID_STATE;
     }
     size_t len = 0;

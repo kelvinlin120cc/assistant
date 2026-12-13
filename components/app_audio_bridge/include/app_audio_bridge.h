@@ -20,15 +20,20 @@ typedef struct {
 
 /** Initialize BSP ES8311 codec, resamplers and Opus encoder/decoder.
  *
- *  @param opus_rate Opus sample rate for this session. The cloud service may
- *                   pick a rate other than the requested one (it answers the
- *                   hello with e.g. 24000), so this is not a compile-time
- *                   constant. 0 selects the 16000 Hz default.
+ *  The two directions run at different rates on this service: the uplink is
+ *  encoded at the rate the hello requests (16 kHz) while the downlink follows
+ *  the server's chosen rate (e.g. 24 kHz). Encoding a 24 kHz 60 ms frame
+ *  crashes inside the Opus CELT encoder, so they cannot share one rate.
  *
- *  Requires CONFIG_CODEC_ES8311_SUPPORT=y. The hardware rate must be an integer
- *  multiple of @p opus_rate (48 kHz / 24 kHz = 2 is fine). Call once per session
- *  from a task. */
-esp_err_t app_audio_bridge_init(uint32_t opus_rate);
+ *  @param encode_rate Rate for the microphone -> Opus path. 0 selects 16 kHz.
+ *  @param play_rate   Rate of the Opus frames the server sends; the decoder is
+ *                     configured for it and resampled to the hardware rate.
+ *                     0 reuses @p encode_rate.
+ *
+ *  Both rates must divide or be divided by the 48 kHz hardware rate so the
+ *  conversion stays frame-exact. Requires CONFIG_CODEC_ES8311_SUPPORT=y. Call
+ *  once per session from a task. */
+esp_err_t app_audio_bridge_init(uint32_t encode_rate, uint32_t play_rate);
 
 /** Capture one frame and return the encoded Opus bytes.
  *
@@ -43,6 +48,14 @@ esp_err_t app_audio_bridge_play_opus(const uint8_t *data, size_t len);
 /** Run the local loopback once: capture a frame and immediately play it back.
  *  Used by the hardware self-test; conversation code uses the two calls above. */
 esp_err_t app_audio_bridge_loopback_once(void);
+
+/** Encode one synthetic frame with the configured encoder.
+ *
+ *  Isolates the encoder from the microphone and the transport: it feeds a known
+ *  PCM pattern straight to esp_opus_enc_process(). Call after
+ *  app_audio_bridge_init(); a failure here means the fault is in the codec, not
+ *  in capture. */
+esp_err_t app_audio_bridge_selftest_encode(void);
 
 /** Copy the latest latency/throughput stats (thread-safe snapshot). */
 esp_err_t app_audio_bridge_get_stats(app_audio_bridge_stats_t *out);
