@@ -27,6 +27,7 @@ esp_err_t app_status_ui_create(esp_gsp_handle_t ui, app_status_ui_handle_t *out)
 typedef enum {
     APP_STATUS_PAGE_HOME = 0,   /**< Avatar with the settings and microphone controls. */
     APP_STATUS_PAGE_SETTINGS,   /**< Network status, activation code, retry. */
+    APP_STATUS_PAGE_CHAT,       /**< Live speech-to-text transcript. */
 } app_status_page_t;
 
 /** What the activation section of the settings page is showing.
@@ -67,6 +68,10 @@ esp_err_t app_status_ui_set_network(app_status_ui_handle_t h, bool connected,
 esp_err_t app_status_ui_set_activation(app_status_ui_handle_t h,
                                        app_status_activation_t state, const char *code);
 
+/** Refresh the chat transcript from app_chat_log. Show the newest entries at
+ *  the bottom, oldest at the top; rows without a message are hidden. */
+esp_err_t app_status_ui_set_chat_messages(app_status_ui_handle_t h);
+
 /** Reflect whether a conversation is running by swapping the microphone icon.
  *
  *  The icon is the only feedback on the home page: idle is a neutral disc, active
@@ -81,6 +86,8 @@ esp_err_t app_status_ui_set_mic_active(app_status_ui_handle_t h, bool active);
 bool app_status_ui_is_settings_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_back_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_mic_event(const esp_gsp_event_t *event);
+bool app_status_ui_is_chat_event(const esp_gsp_event_t *event);
+bool app_status_ui_is_chat_back_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_wifi_card_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_retry_event(const esp_gsp_event_t *event);
 

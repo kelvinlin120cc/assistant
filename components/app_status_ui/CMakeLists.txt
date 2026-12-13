@@ -12,7 +12,7 @@ list(APPEND mosaico_ui_bundle_scenes
 
 idf_component_register(SRCS "app_status_ui.c"
     INCLUDE_DIRS "include"
-    REQUIRES esp-gsp esp_mosaico_gsp_bundle log)
+    REQUIRES app_chat_log esp-gsp esp_mosaico_gsp_bundle log)
 
 include("${MOSAICO_UTILS_ROOT}/mosaico-tools/cmake/gsp_bundle.cmake")
 mosaico_gsp_add_ui_bundle_scenes(${COMPONENT_LIB} ${mosaico_ui_bundle_scenes})

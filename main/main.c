@@ -10,6 +10,7 @@
 
 #include "app_assistant_state.h"
 #include "app_audio_bridge.h"
+#include "app_chat_log.h"
 #include "app_config.h"
 #include "app_display.h"
 #include "app_status_ui.h"
@@ -136,8 +137,14 @@ static volatile bool s_portal_hint_pending;
  *  binding instruction -- the OTA response carries both an activation object
  *  and mqtt credentials, and the transport event is emitted last. */
 static volatile bool s_awaiting_binding;
+/** True while the chat transcript page is on screen, so new sentences are
+ *  pushed to it instead of waiting for the user to reopen the page. */
+static volatile bool s_chat_visible;
+
 /** UI requests recorded on the render task and applied by the picker task.
  *  The GSP callback runs on the render task, so it may only set flags. */
+static volatile bool s_chat_pending;
+static volatile bool s_chat_back_pending;
 static volatile bool s_settings_pending;
 static volatile bool s_back_pending;
 static volatile bool s_mic_pending;
@@ -458,6 +465,14 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
      * display path cannot be exercised from the host. */
     ESP_LOGI(TAG, "UI event type=%d action=%u scene=%u", (int)event->type,
              (unsigned)event->action_id, (unsigned)event->scene_id);
+    if (app_status_ui_is_chat_event(event)) {
+        s_chat_pending = true;
+        return;
+    }
+    if (app_status_ui_is_chat_back_event(event)) {
+        s_chat_back_pending = true;
+        return;
+    }
     if (app_status_ui_is_settings_event(event)) {
         s_settings_pending = true;
         return;
@@ -672,6 +687,23 @@ static void wifi_picker_task(void *arg) {
             (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
         }
 
+
+
+        if (s_chat_pending) {
+            s_chat_pending = false;
+            if (application.status_ui != NULL) {
+                s_chat_visible = true;
+                (void)app_status_ui_set_chat_messages(application.status_ui);
+                (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_CHAT);
+            }
+        }
+        if (s_chat_back_pending) {
+            s_chat_back_pending = false;
+            if (application.status_ui != NULL) {
+                s_chat_visible = false;
+                (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
+            }
+        }
         if (s_settings_pending) {
             s_settings_pending = false;
             open_settings();
@@ -685,9 +717,13 @@ static void wifi_picker_task(void *arg) {
             request_activation_retry();
         }
         /* The card mirrors a link that can drop on its own, so it is refreshed
-         * rather than only on events. */
+         * rather than only on events. The transcript is refreshed on the same
+         * tick while the chat page is open, so new sentences appear live. */
         if ((ticks % 2) == 0) {
             sync_network_card();
+            if (s_chat_visible && application.status_ui != NULL) {
+                (void)app_status_ui_set_chat_messages(application.status_ui);
+            }
         }
         if (s_back_pending) {
             s_back_pending = false;
@@ -1364,6 +1400,7 @@ static void assistant_task(void *arg) {
 void app_main(void) {
     // Shared state first: every later stage writes it and the UI subscribes.
     ESP_ERROR_CHECK(app_assistant_state_init());
+    ESP_ERROR_CHECK(app_chat_log_init());
     ESP_ERROR_CHECK(app_assistant_state_subscribe(on_state_changed, NULL));
 
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_iris_boot_probe());

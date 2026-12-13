@@ -6,6 +6,8 @@
 
 #include "esp_log.h"
 
+#include "app_chat_log.h"
+
 // The scene-qualified bind IDs are only declared when this is set before the
 // include; in a multi-scene bundle the plain GSP_BIND_* names are #undef'd at
 // the end of the generated header.
@@ -194,16 +196,83 @@ esp_err_t app_status_ui_show_page(app_status_ui_handle_t h, app_status_page_t pa
      * render task applies them in order rather than the caller switching
      * scenes. Showing one hides the other. */
     const bool settings = page == APP_STATUS_PAGE_SETTINGS;
-    const esp_gsp_err_t home =
-        esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_HOME_PAGE_VISIBLE, !settings);
+    const bool chat = page == APP_STATUS_PAGE_CHAT;
+    const esp_gsp_err_t home = esp_gsp_set_visible(
+        h->ui, GSP_ASSISTANT_STATUS_BIND_HOME_PAGE_VISIBLE, !settings && !chat);
     const esp_gsp_err_t config = esp_gsp_set_visible(
         h->ui, GSP_ASSISTANT_STATUS_BIND_SETTINGS_PAGE_VISIBLE, settings);
-    if (home != ESP_GSP_OK || config != ESP_GSP_OK) {
-        ESP_LOGE(TAG, "show_page(%d) failed: 0x%X/0x%X", (int)page, (unsigned)home,
-                 (unsigned)config);
+    const esp_gsp_err_t transcript = esp_gsp_set_visible(
+        h->ui, GSP_ASSISTANT_STATUS_BIND_CHAT_PAGE_VISIBLE, chat);
+    if (home != ESP_GSP_OK || config != ESP_GSP_OK || transcript != ESP_GSP_OK) {
+        ESP_LOGE(TAG, "show_page(%d) failed: 0x%X/0x%X/0x%X", (int)page, (unsigned)home,
+                 (unsigned)config, (unsigned)transcript);
         return ESP_FAIL;
     }
+    if (chat) {
+        (void)app_status_ui_set_chat_messages(h);
+    }
     return ESP_OK;
+}
+
+esp_err_t app_status_ui_set_chat_messages(app_status_ui_handle_t h) {
+    if (!h) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const size_t total = app_chat_log_count();
+    const size_t shown = total < 6 ? total : 6;
+    const size_t first = total - shown;   // newest six, oldest at the top
+
+    const uint16_t row_binds[6] = {
+        GSP_ASSISTANT_STATUS_BIND_CHAT_ROW0_VISIBLE,
+        GSP_ASSISTANT_STATUS_BIND_CHAT_ROW1_VISIBLE,
+        GSP_ASSISTANT_STATUS_BIND_CHAT_ROW2_VISIBLE,
+        GSP_ASSISTANT_STATUS_BIND_CHAT_ROW3_VISIBLE,
+        GSP_ASSISTANT_STATUS_BIND_CHAT_ROW4_VISIBLE,
+        GSP_ASSISTANT_STATUS_BIND_CHAT_ROW5_VISIBLE,
+    };
+    /* Use the generated object-key setter, the same one the working network
+     * card uses. The generic bind path reaches the same widget but did not
+     * shape CJK text correctly on the device. */
+    typedef esp_err_t (*text_setter_t)(esp_gsp_handle_t, const char *);
+    const text_setter_t text_setters[6] = {
+        gsp_assistant_status_chat_text0_set_text,
+        gsp_assistant_status_chat_text1_set_text,
+        gsp_assistant_status_chat_text2_set_text,
+        gsp_assistant_status_chat_text3_set_text,
+        gsp_assistant_status_chat_text4_set_text,
+        gsp_assistant_status_chat_text5_set_text,
+    };
+    const text_setter_t who_setters[6] = {
+        gsp_assistant_status_chat_who0_set_text,
+        gsp_assistant_status_chat_who1_set_text,
+        gsp_assistant_status_chat_who2_set_text,
+        gsp_assistant_status_chat_who3_set_text,
+        gsp_assistant_status_chat_who4_set_text,
+        gsp_assistant_status_chat_who5_set_text,
+    };
+    for (size_t row = 0; row < 6; ++row) {
+        const app_chat_entry_t *entry = row < shown ? app_chat_log_get(first + row) : NULL;
+        const bool visible = entry != NULL;
+        (void)esp_gsp_set_visible(h->ui, row_binds[row], visible);
+        if (entry != NULL) {
+            (void)text_setters[row](h->ui, entry->text);
+            (void)who_setters[row](h->ui,
+                                   entry->speaker == APP_CHAT_USER ? "我" : "小智");
+        }
+    }
+    (void)esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_CHAT_EMPTY_VISIBLE,
+                              shown == 0);
+    return ESP_OK;
+}
+
+bool app_status_ui_is_chat_event(const esp_gsp_event_t *event) {
+    return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
+           gsp_assistant_status_event_is_on_chat(event);
+}
+
+bool app_status_ui_is_chat_back_event(const esp_gsp_event_t *event) {
+    return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
+           gsp_assistant_status_event_is_on_chat_back(event);
 }
 
 esp_err_t app_status_ui_set_mic_active(app_status_ui_handle_t h, bool active) {

@@ -18,6 +18,7 @@
 #include "esp_log.h"
 #include "mqtt_client.h"
 
+#include "app_chat_log.h"
 #include "xiaozhi_internal.h"
 
 static const char *TAG = "xiaozhi_mqtt";
@@ -235,8 +236,25 @@ static void handle_message(const char *json, size_t len) {
         cJSON *state = cJSON_GetObjectItem(root, "state");
         const char *value = cJSON_IsString(state) ? state->valuestring : "";
         ESP_LOGI(TAG, "server tts state=%s", value);
+        /* One sentence of the agent's reply arrives with sentence_start; the
+         * transcript is what the chat page shows while it is being spoken. */
+        if (strcmp(value, "sentence_start") == 0) {
+            cJSON *text = cJSON_GetObjectItem(root, "text");
+            if (cJSON_IsString(text) && text->valuestring[0] != '\0') {
+                (void)app_chat_log_append(APP_CHAT_AGENT, text->valuestring,
+                                          strlen(text->valuestring));
+            }
+        }
         if (strcmp(value, "stop") == 0) {
             xiaozhi_emit(APP_XZ_EVT_TTS_STOP, NULL, 0);
+        }
+    } else if (strcmp(name, "stt") == 0) {
+        /* Text recognised from the user's speech. */
+        cJSON *text = cJSON_GetObjectItem(root, "text");
+        if (cJSON_IsString(text) && text->valuestring[0] != '\0') {
+            ESP_LOGI(TAG, "user said: %s", text->valuestring);
+            (void)app_chat_log_append(APP_CHAT_USER, text->valuestring,
+                                      strlen(text->valuestring));
         }
     } else {
         ESP_LOGI(TAG, "server message type=%s", name);
