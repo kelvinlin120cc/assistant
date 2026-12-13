@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdio.h>
+#include <math.h>
 #include <string.h>
 
 #include "bsp/audio.h"
@@ -79,6 +80,8 @@ typedef struct {
     /** Counts microphone read failures so the loopback can report them
      *  periodically instead of on every 5 ms iteration. */
     uint32_t read_failures;
+    /** Downlink frames decoded since init; used to bound the diagnostics. */
+    uint32_t play_frames;
     /** Opus sample rate of the microphone -> uplink path. */
     uint32_t opus_rate;
     /** Opus sample rate of the downlink path (the server's choice). */
@@ -363,9 +366,43 @@ esp_err_t app_audio_bridge_play_opus(const uint8_t *data, size_t len) {
         return ESP_FAIL;
     }
 
-    uint32_t back_samples = s_bridge.play_hw_samples;
+    /* Resample exactly what the decoder produced. Feeding the fixed 60 ms frame
+     * size instead played stale bytes from the previous packet whenever a packet
+     * was shorter, which is heard as noise between words. */
+    const uint32_t decoded_samples = (uint32_t)(dec_frame.decoded_size / sizeof(int16_t));
+    if (decoded_samples == 0 || decoded_samples > s_bridge.play_samples) {
+        ESP_LOGE(TAG, "unexpected decoded size %u samples", (unsigned)decoded_samples);
+        return ESP_FAIL;
+    }
+    /* Diagnostic: the first frames of a reply report what the decoder really
+     * produced, so a frame-duration or rate mismatch is visible in the log
+     * instead of only being heard as noise. */
+    if (s_bridge.play_frames < 3 || (s_bridge.play_frames % 500) == 0) {
+        int32_t peak = 0;
+        int64_t energy = 0;
+        const int16_t *pcm = (const int16_t *)s_bridge.decoded16k;
+        for (uint32_t i = 0; i < decoded_samples; ++i) {
+            const int32_t v = pcm[i];
+            energy += (int64_t)v * v;
+            const int32_t a = v < 0 ? -v : v;
+            if (a > peak) {
+                peak = a;
+            }
+        }
+        const int32_t rms = (int32_t)sqrt((double)energy / (double)decoded_samples);
+        ESP_LOGI(TAG,
+                 "rx frame %u: bytes=%u samples=%u info(rate=%d ch=%d frame_size=%d) peak=%d rms=%d",
+                 (unsigned)s_bridge.play_frames, (unsigned)dec_frame.decoded_size,
+                 (unsigned)decoded_samples, (int)dec_info.sample_rate,
+                 (int)dec_info.channel, (int)dec_info.frame_size, (int)peak, (int)rms);
+    }
+    ++s_bridge.play_frames;
+
+    const uint32_t expect_hw =
+        (uint32_t)((uint64_t)decoded_samples * HW_RATE / s_bridge.play_rate);
+    uint32_t back_samples = expect_hw;
     ret = esp_ae_rate_cvt_process(s_bridge.rate_up, s_bridge.decoded16k,
-                                  s_bridge.play_samples, s_bridge.mono48k_back,
+                                  decoded_samples, s_bridge.mono48k_back,
                                   &back_samples);
     if (ret != ESP_AE_ERR_OK || back_samples == 0) {
         ESP_LOGE(TAG, "rate_cvt opus->hw failed: %d out=%u", ret, (unsigned)back_samples);

@@ -82,9 +82,19 @@ static void rx_task(void *arg) {
     (void)arg;
     static uint8_t packet[UDP_PACKET_MAX];
     static uint8_t plain[UDP_PACKET_MAX];
+    uint32_t datagrams = 0;
 
     while (s_udp.open) {
         const int n = recv(s_udp.sock, packet, sizeof(packet), 0);
+        if (n > 0) {
+            /* Diagnostics: proves whether the server is sending audio at all,
+             * which "no sound" alone cannot distinguish from a decode fault. */
+            if (datagrams < 3 || (datagrams % 500) == 0) {
+                ESP_LOGI(TAG, "rx datagram %u: %d bytes type=0x%02x", (unsigned)datagrams, n,
+                         (unsigned)(n > 0 ? packet[0] : 0));
+            }
+            ++datagrams;
+        }
         if (n <= UDP_HEADER_SIZE) {
             if (n < 0) {
                 /* recv() returns once the socket is shut down; the loop

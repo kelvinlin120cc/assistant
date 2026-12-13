@@ -529,6 +529,7 @@ static void wifi_picker_task(void *arg) {
             cancel_network_change();
         }
 
+
         if (s_portal_hint_pending) {
             s_portal_hint_pending = false;
             update_portal_hint();
