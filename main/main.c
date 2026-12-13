@@ -61,6 +61,18 @@ static struct {
  *  they preempted it, the TE present queue could not be serviced and the panel
  *  reported "spi transmit (queue) color failed". */
 #define APP_AUDIO_TASK_PRIO 3
+/** Core for the audio tasks. Pinned away from the default so the display/
+ *  present pipeline on the other core is not competing with Opus work. */
+#define APP_AUDIO_CORE 0
+
+/** Start one listening turn automatically when the audio channel opens.
+ *
+ *  Disabled: the panel pipeline is already oversubscribed (TE schedule reports
+ *  190-380% of the frame budget) and streaming the microphone pushes it over,
+ *  so the SPI color transfers fail with ESP_ERR_NO_MEM and the display stalls.
+ *  The audio path itself is ready; the trigger returns once a "talk" control
+ *  exists and the display path has headroom. */
+#define APP_AUDIO_UPLINK_AUTOSTART 0
 /** Picker housekeeping period. Short so a CHANGE WIFI tap is serviced quickly;
  *  the AP snapshot itself is refreshed every APP_AP_REFRESH_TICKS of these. */
 #define APP_PICKER_TICK_MS 500
@@ -503,14 +515,23 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             /* The server chose the audio rate; the codec must follow it rather
              * than the 16 kHz the hello requested. */
             const uint32_t rate = app_xiaozhi_audio_sample_rate();
+            ESP_LOGI(TAG, "heap before audio: internal free=%u largest=%u psram free=%u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
             set_state(APP_AS_ONLINE_IDLE, "Channel ready");
             if (app_audio_bridge_init(rate) != ESP_OK) {
                 set_state(APP_AS_ERROR, "Audio init failed");
                 break;
             }
+            ESP_LOGI(TAG, "heap after audio init: internal free=%u largest=%u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
             if (s_play_queue != NULL) {
-                xTaskCreate(audio_playback_task, "audio_play", 6144, NULL, APP_AUDIO_TASK_PRIO, NULL);
-                xTaskCreate(audio_uplink_task, "audio_up", 6144, NULL, APP_AUDIO_TASK_PRIO, NULL);
+                xTaskCreatePinnedToCore(audio_playback_task, "audio_play", 6144, NULL, APP_AUDIO_TASK_PRIO, NULL, APP_AUDIO_CORE);
+#if APP_AUDIO_UPLINK_AUTOSTART
+                xTaskCreatePinnedToCore(audio_uplink_task, "audio_up", 6144, NULL, APP_AUDIO_TASK_PRIO, NULL, APP_AUDIO_CORE);
+#endif
             }
             break;
         }
