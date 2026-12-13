@@ -1,4 +1,4 @@
-CONFIG_IDF_TARGET="esp32s31"
+﻿CONFIG_IDF_TARGET="esp32s31"
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 
@@ -62,3 +62,10 @@ CONFIG_CODEC_ES8311_SUPPORT=y
 # Keep the second-stage bootloader within the retained 0x8000 partition-table
 # offset (max 0x6000). The WDT in the bootloader is not needed for IDEA apps.
 CONFIG_BOOTLOADER_WDT_ENABLE=n
+
+# The CO5300 TE-synchronised presenter wedges after ~900 presents in this
+# application: present_te_compose reports 'ticket N submit failed:
+# ESP_ERR_NO_MEM' and the panel stops updating. With TE off the same build runs
+# indefinitely (0 render failures over 168 s) and redraws only when the UI
+# changes, which is all this screen needs.
+CONFIG_BSP_CO5300_ENABLE_TE=n

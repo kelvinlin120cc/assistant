@@ -222,6 +222,7 @@ esp_err_t app_audio_bridge_capture_opus(uint8_t *out, size_t capacity, size_t *o
      * every successful read look like "read 0 bytes", which is why this whole
      * path reported failure while the microphone was working. */
     int ret = esp_codec_dev_read(s_bridge.mic, s_bridge.hw_in, IO_CHUNK_BYTES);
+    ESP_LOGI(TAG, "capture: read=%d", ret);
     if (ret != ESP_CODEC_DEV_OK) {
         if ((s_bridge.read_failures % 83u) == 0u) {
             ESP_LOGE(TAG, "codec read failed: %d, n=%lu", ret,
@@ -233,6 +234,7 @@ esp_err_t app_audio_bridge_capture_opus(uint8_t *out, size_t capacity, size_t *o
 
     /* 2) Stereo -> mono at 48 kHz. */
     ret = esp_ae_ch_cvt_process(s_bridge.ch_2to1, HW_SAMPLES, s_bridge.hw_in, s_bridge.mono48k);
+    ESP_LOGI(TAG, "capture: ch_cvt=%d", ret);
     if (ret != ESP_AE_ERR_OK) {
         ESP_LOGE(TAG, "ch_cvt 2->1 failed: %d", ret);
         return ESP_FAIL;
@@ -242,6 +244,7 @@ esp_err_t app_audio_bridge_capture_opus(uint8_t *out, size_t capacity, size_t *o
     uint32_t out_samples = OPUS_SAMPLES;
     ret = esp_ae_rate_cvt_process(s_bridge.rate_down, s_bridge.mono48k, HW_SAMPLES,
                                   s_bridge.mono16k, &out_samples);
+    ESP_LOGI(TAG, "capture: rate_cvt=%d out=%u", ret, (unsigned)out_samples);
     if (ret != ESP_AE_ERR_OK || out_samples == 0) {
         ESP_LOGE(TAG, "rate_cvt hw->opus failed: %d out=%u", ret, (unsigned)out_samples);
         return ESP_FAIL;
@@ -259,6 +262,7 @@ esp_err_t app_audio_bridge_capture_opus(uint8_t *out, size_t capacity, size_t *o
         .pts = 0,
     };
     ret = esp_opus_enc_process(s_bridge.opus_enc, &in_frame, &out_frame);
+    ESP_LOGI(TAG, "capture: opus=%d bytes=%u", ret, (unsigned)out_frame.encoded_bytes);
     if (ret != ESP_AUDIO_ERR_OK || out_frame.encoded_bytes == 0) {
         ESP_LOGE(TAG, "opus encode failed: %d", ret);
         return ESP_FAIL;

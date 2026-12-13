@@ -18,6 +18,8 @@
 #include "app_xiaozhi_client.h"
 #include "esp_iris.h"
 #include "esp_heap_caps.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "iris_ota_support.h"
@@ -123,6 +125,41 @@ typedef struct {
     uint16_t len;
     uint8_t data[APP_AUDIO_FRAME_MAX];
 } audio_frame_t;
+
+/* --- Persistent breadcrumbs -------------------------------------------------
+ *
+ * A reset replaces the log ring, and a software reset leaves no panic, so a run
+ * that dies says nothing about where it died. These helpers keep the last
+ * reached phase in an application-owned NVS namespace and report it on the next
+ * boot. Writes happen only at phase boundaries, never per audio frame. */
+
+/** Record a phase name; ignores NVS errors, callable from any task. */
+static void breadcrumb(const char *phase) {
+    nvs_handle_t handle;
+    if (nvs_open("assist_dbg", NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    if (nvs_set_str(handle, "phase", phase) == ESP_OK) {
+        (void)nvs_commit(handle);
+    }
+    nvs_close(handle);
+}
+
+/** Report the phase the previous run reached, then clear it. */
+static void breadcrumb_report(void) {
+    nvs_handle_t handle;
+    if (nvs_open("assist_dbg", NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    char value[64];
+    size_t size = sizeof(value);
+    if (nvs_get_str(handle, "phase", value, &size) == ESP_OK) {
+        ESP_LOGW(TAG, "previous run reached: %s", value);
+        (void)nvs_erase_key(handle, "phase");
+        (void)nvs_commit(handle);
+    }
+    nvs_close(handle);
+}
 
 static QueueHandle_t s_play_queue;
 static void audio_playback_task(void *arg);
@@ -673,11 +710,13 @@ static void audio_playback_task(void *arg) {
  *  push-to-talk input) comes later. */
 static void audio_uplink_task(void *arg) {
     (void)arg;
+    breadcrumb("uplink start");
     if (app_xiaozhi_audio_listen_start() != ESP_OK) {
         set_state(APP_AS_ERROR, "Listen start failed");
         vTaskDelete(NULL);
         return;
     }
+    breadcrumb("uplink listening");
     set_state(APP_AS_LISTENING, "Listening...");
 
     uint8_t *frame = heap_caps_malloc(APP_AUDIO_FRAME_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -688,15 +727,33 @@ static void audio_uplink_task(void *arg) {
     }
     int sent = 0;
     for (int i = 0; i < APP_UPLINK_FRAMES; ++i) {
+        const bool trace = (i % 5) == 0;
         size_t len = 0;
-        if (app_audio_bridge_capture_opus(frame, APP_AUDIO_FRAME_MAX, &len) == ESP_OK &&
-                app_xiaozhi_audio_send(frame, len) > 0) {
-            ++sent;
+        if (trace) {
+            breadcrumb("uplink capture");
+        }
+        const esp_err_t cap = app_audio_bridge_capture_opus(frame, APP_AUDIO_FRAME_MAX, &len);
+        if (trace) {
+            ESP_LOGI(TAG, "uplink %d: capture=%s len=%u", i, esp_err_to_name(cap),
+                     (unsigned)len);
+        }
+        if (cap == ESP_OK) {
+            if (trace) {
+                breadcrumb("uplink send");
+            }
+            const int sent_bytes = app_xiaozhi_audio_send(frame, len);
+            if (trace) {
+                ESP_LOGI(TAG, "uplink %d: send=%d", i, sent_bytes);
+            }
+            if (sent_bytes > 0) {
+                ++sent;
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(APP_XIAOZHI_FRAME_DURATION));
     }
     heap_caps_free(frame);
 
+    breadcrumb("uplink done");
     (void)app_xiaozhi_audio_listen_stop();
     char line[40];
     snprintf(line, sizeof(line), "Sent %d frames", sent);
@@ -707,6 +764,7 @@ static void audio_uplink_task(void *arg) {
 
 static void assistant_task(void *arg) {
     (void)arg;
+    breadcrumb_report();
     set_state(APP_AS_BOOT, "Starting");
 
     /* P2: wait for station connectivity (user may need to provision first).

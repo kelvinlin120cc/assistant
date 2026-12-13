@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 
 #include "app_display.h"
 
@@ -85,6 +85,8 @@ esp_err_t app_display_init(esp_gsp_esp_lcd_config_t *out_config)
      * zero field would take esp-gsp's 12288-byte default and overflow. */
     config.task_stack_size = APP_DISPLAY_RENDER_STACK_BYTES;
     config.task_stack_size_freetype = APP_DISPLAY_RENDER_STACK_BYTES;
+    /* Diagnostic: log rendered fps every 5 s. */
+    config.perf_log = true;
     /* CO5300 QSPI requires both the X origin and width in multiples of 4 pixels.
      * GSP defaults to no expansion; the BSP rounder only covers LVGL. */
     config.render_alignment = (esp_display_present_render_alignment_t) {
