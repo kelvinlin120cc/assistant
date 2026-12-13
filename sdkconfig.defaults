@@ -69,3 +69,26 @@ CONFIG_BOOTLOADER_WDT_ENABLE=n
 # indefinitely (0 render failures over 168 s) and redraws only when the UI
 # changes, which is all this screen needs.
 CONFIG_BSP_CO5300_ENABLE_TE=n
+
+# esp_audio_codec ships two esp32s31 libraries. The default (esp32s31_esp_c) is a
+# portable C build whose Opus encoder faults inside celt_encode_with_ec /
+# clt_mdct_forward_c on every configuration tried. The ASM library is byte-identical
+# to the esp32p4 one (same SHA-256), which the reference implementation runs fine.
+CONFIG_ESP_AUDIO_CODEC_S31_USE_ASM=y
+
+# inside clt_mdct_forward_c with a null-pointer store (mtval=0): its hot working state lives
+# on the task stack, and PSRAM stack accesses are far slower and not always coherent.
+
+# malloc. With the default 16384 threshold that lands in PSRAM, and the encoder
+# then faults inside clt_mdct_forward_c with a null-pointer store (mtval=0, mcause
+# 0x1b). Keep every allocation up to 64 KB in internal RAM.
+
+# stack (about 5.4 KB for 20 ms frames) and the measured total encode path needs
+# for two such blocks; place large task stacks in PSRAM, which has 30 MB free.
+# The Opus encoder needs ~20 KB of task stack (run_prefilter allocates
+# ((N+1024)*CC*4) bytes). Internal RAM cannot provide two contiguous 32 KB
+# blocks, so audio task stacks live in PSRAM; the audio tasks never touch flash.
+# Only the two audio tasks use PSRAM stacks, via xTaskCreatePinnedToCoreWithCaps;
+# placing ALL dynamic stacks in PSRAM (FREERTOS_PLACE_TASK_STACKS_IN_EXT_RAM) crashes
+# the main task during early MMU cache freeze.
+CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y

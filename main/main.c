@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,11 +63,16 @@ static struct {
 /** Audio tasks must sit BELOW the GSP render task (priority 4): at priority 5
  *  they preempted it, the TE present queue could not be serviced and the panel
  *  reported "spi transmit (queue) color failed". */
-/** Audio task stack. The Opus encoder is stack-hungry: celt_encode_with_ec
- *  needs kilobytes on top of esp_opus_enc_process. With 6144 bytes the task
- *  overflowed its stack and faulted on a store inside the encoder (retained
- *  core dumps, at 16/24 kHz and 20/60 ms alike). */
-#define APP_AUDIO_TASK_STACK 16384
+/** Audio task stack.
+ *
+ *  Measured, not guessed: the codec probe runs the exact encode path in a
+ *  32768-byte task and reports a 12552-byte high-water mark, so the encoder
+ *  plus its callers use about 20 KiB of stack (run_prefilter allocates
+ *  ((N+1024)*CC*4) bytes dynamically for its prefilter state). Every stack
+ *  tried before -- 6144, 8192 and 16384 -- was below that and overflowed,
+ *  corrupting the encoder's arguments and faulting inside celt_encode_with_ec /
+ *  clt_mdct_forward_c with mcause 0x1b. */
+#define APP_AUDIO_TASK_STACK 32768
 #define APP_AUDIO_TASK_PRIO 3
 /** Core for the audio tasks. Pinned away from the default so the display/
  *  present pipeline on the other core is not competing with Opus work. */
@@ -94,8 +99,8 @@ static struct {
  *  the encrypted UDP channel all work with this off. */
 /** Run the codec probe matrix at boot instead of the normal flow. */
 #define APP_AUDIO_PROBE 0
-#define APP_AUDIO_ENABLE 0
-#define APP_AUDIO_UPLINK_AUTOSTART 0
+#define APP_AUDIO_ENABLE 1
+#define APP_AUDIO_UPLINK_AUTOSTART 1
 /** Picker housekeeping period. Short so a CHANGE WIFI tap is serviced quickly;
  *  the AP snapshot itself is refreshed every APP_AP_REFRESH_TICKS of these. */
 #define APP_PICKER_TICK_MS 500
@@ -599,12 +604,26 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 #if APP_AUDIO_ENABLE
             if (s_play_queue != NULL) {
-                xTaskCreatePinnedToCore(audio_playback_task, "audio_play", APP_AUDIO_TASK_STACK, NULL, APP_AUDIO_TASK_PRIO, NULL, APP_AUDIO_CORE);
-                /* Prove the codec before the microphone and the transport are
-                 * involved; a crash after this point is not the encoder's. */
-                (void)app_audio_bridge_selftest_encode();
+                /* The codec was proven on the channel-open path before: the
+                 * probe matrix encodes every configuration on a 32 KiB task.
+                 * Do NOT encode on this task - it is the MQTT task, whose stack
+                 * is far too small for run_prefilter's dynamic allocation, and
+                 * the earlier self-test call here overflowed it. */
+                if (xTaskCreatePinnedToCoreWithCaps(audio_playback_task, "audio_play",
+                                            APP_AUDIO_TASK_STACK, NULL,
+                                            APP_AUDIO_TASK_PRIO, NULL,
+                                            APP_AUDIO_CORE,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+                    ESP_LOGE(TAG, "audio_play task creation failed");
+                }
 #if APP_AUDIO_UPLINK_AUTOSTART
-                xTaskCreatePinnedToCore(audio_uplink_task, "audio_up", APP_AUDIO_TASK_STACK, NULL, APP_AUDIO_TASK_PRIO, NULL, APP_AUDIO_CORE);
+                if (xTaskCreatePinnedToCoreWithCaps(audio_uplink_task, "audio_up",
+                                            APP_AUDIO_TASK_STACK, NULL,
+                                            APP_AUDIO_TASK_PRIO, NULL,
+                                            APP_AUDIO_CORE,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+                    ESP_LOGE(TAG, "audio_up task creation failed");
+                }
 #endif
             }
 #endif
@@ -749,13 +768,14 @@ static void audio_playback_task(void *arg) {
  *  push-to-talk input) comes later. */
 static void audio_uplink_task(void *arg) {
     (void)arg;
-    breadcrumb("uplink start");
+    /* No breadcrumb()/NVS here: this task's stack lives in PSRAM, and a flash
+     * write disables the caches, which asserts on a PSRAM-stacked task. The
+     * trace logs below are UART-only and stay. */
     if (app_xiaozhi_audio_listen_start() != ESP_OK) {
         set_state(APP_AS_ERROR, "Listen start failed");
         vTaskDelete(NULL);
         return;
     }
-    breadcrumb("uplink listening");
     set_state(APP_AS_LISTENING, "Listening...");
 
     uint8_t *frame = heap_caps_malloc(APP_AUDIO_FRAME_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -768,18 +788,12 @@ static void audio_uplink_task(void *arg) {
     for (int i = 0; i < APP_UPLINK_FRAMES; ++i) {
         const bool trace = (i % 5) == 0;
         size_t len = 0;
-        if (trace) {
-            breadcrumb("uplink capture");
-        }
         const esp_err_t cap = app_audio_bridge_capture_opus(frame, APP_AUDIO_FRAME_MAX, &len);
         if (trace) {
             ESP_LOGI(TAG, "uplink %d: capture=%s len=%u", i, esp_err_to_name(cap),
                      (unsigned)len);
         }
         if (cap == ESP_OK) {
-            if (trace) {
-                breadcrumb("uplink send");
-            }
             const int sent_bytes = app_xiaozhi_audio_send(frame, len);
             if (trace) {
                 ESP_LOGI(TAG, "uplink %d: send=%d", i, sent_bytes);
@@ -792,7 +806,6 @@ static void audio_uplink_task(void *arg) {
     }
     heap_caps_free(frame);
 
-    breadcrumb("uplink done");
     (void)app_xiaozhi_audio_listen_stop();
     char line[40];
     snprintf(line, sizeof(line), "Sent %d frames", sent);
@@ -802,15 +815,37 @@ static void audio_uplink_task(void *arg) {
 }
 #endif  /* APP_AUDIO_ENABLE */
 
+/** Codec probe task stack. Must exceed the encoder's own dynamic allocation
+ *  (see the call site) with margin for the rest of the call chain. */
+#define APP_CODEC_PROBE_STACK 32768
+
+/** Run the codec configuration probe and report how much stack it needed. */
+static void codec_probe_task(void *arg) {
+    (void)arg;
+    set_status("Probing codec");
+    ESP_LOGI(TAG, "codec probe task: stack=%d", APP_CODEC_PROBE_STACK);
+    (void)app_audio_bridge_probe_matrix();
+    ESP_LOGI(TAG, "codec probe task: stack high-water=%u bytes remaining",
+             (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
+    vTaskDelete(NULL);
+}
+
 static void assistant_task(void *arg) {
     (void)arg;
     breadcrumb_report();
     set_state(APP_AS_BOOT, "Starting");
 #if APP_AUDIO_PROBE
     /* Codec probe runs before Wi-Fi so a crash cannot be blamed on the network
-     * and the next boot can report which configuration killed it. */
-    set_status("Probing codec");
-    (void)app_audio_bridge_probe_libopus();
+     * and the next boot can report which configuration killed it.
+     *
+     * It runs in its own task: run_prefilter() allocates its working area on the
+     * stack with sub sp,sp,((N+1024)*CC*4+23) & ~15, which is 5392 bytes for a
+     * 20 ms frame and 7952 for a 60 ms one, on top of celt_encode_with_ec (496)
+     * and the wrapper. The assistant task's 8192-byte stack cannot hold that,
+     * and a stack overflow shows up as garbage arguments to the encoder rather
+     * than as a stack-overflow panic. */
+    xTaskCreatePinnedToCore(codec_probe_task, "codec_probe", APP_CODEC_PROBE_STACK,
+                            NULL, 3, NULL, 1);
 #endif
 
     /* P2: wait for station connectivity (user may need to provision first).

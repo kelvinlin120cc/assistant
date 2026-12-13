@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 
 #include <stdio.h>
 #include <string.h>
@@ -441,6 +441,10 @@ typedef struct {
     const char *label;
 } probe_cfg_t;
 
+/** Cursor generation. Increment whenever the library or the configuration list
+ *  changes, so the matrix restarts instead of resuming a stale position. */
+#define PROBE_GENERATION 6
+
 /** Try every codec configuration this application could plausibly use and log
  *  each result, so a crash can be pinned to one of them.
  *
@@ -464,8 +468,19 @@ esp_err_t app_audio_bridge_probe_matrix(void) {
     int start = 0;
     nvs_handle_t reader;
     if (nvs_open("assist_dbg", NVS_READWRITE, &reader) == ESP_OK) {
+        int32_t generation = 0;
         int32_t saved = 0;
-        if (nvs_get_i32(reader, "probe_idx", &saved) == ESP_OK && saved >= 0 && saved < total) {
+        /* Bump PROBE_GENERATION when the library or the list changes, otherwise
+         * a cursor left behind by the previous build skips the configurations
+         * that still need testing. */
+        const bool fresh = nvs_get_i32(reader, "probe_gen", &generation) != ESP_OK ||
+                           generation != PROBE_GENERATION;
+        if (fresh) {
+            (void)nvs_set_i32(reader, "probe_gen", PROBE_GENERATION);
+            (void)nvs_set_i32(reader, "probe_idx", 0);
+            (void)nvs_commit(reader);
+        } else if (nvs_get_i32(reader, "probe_idx", &saved) == ESP_OK && saved >= 0 &&
+                   saved < total) {
             start = (int)saved;
         }
         nvs_close(reader);
