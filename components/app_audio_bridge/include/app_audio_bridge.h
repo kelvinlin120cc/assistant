@@ -57,6 +57,14 @@ esp_err_t app_audio_bridge_loopback_once(void);
  *  in capture. */
 esp_err_t app_audio_bridge_selftest_encode(void);
 
+/** Run every plausible codec configuration with synthetic PCM and log the
+ *  result of each: rate (8/16/24 kHz), frame duration (20/60 ms) and the VOIP /
+ *  AUDIO application modes. Records the configuration in NVS before each
+ *  attempt, so a reset identifies the one that killed the firmware.
+ *
+ *  Needs no microphone, transport or task plumbing. */
+esp_err_t app_audio_bridge_probe_matrix(void);
+
 /** Copy the latest latency/throughput stats (thread-safe snapshot). */
 esp_err_t app_audio_bridge_get_stats(app_audio_bridge_stats_t *out);
 

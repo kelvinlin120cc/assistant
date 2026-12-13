@@ -15,6 +15,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -415,6 +416,126 @@ esp_err_t app_audio_bridge_selftest_encode(void) {
     heap_caps_free(pcm);
     heap_caps_free(out);
     return (ret == ESP_AUDIO_ERR_OK && out_frame.encoded_bytes > 0) ? ESP_OK : ESP_FAIL;
+}
+
+/** Record which probe configuration is about to run.
+ *
+ *  The point of the probe is that some configurations kill the firmware, and a
+ *  reset takes the log ring with it. Writing the label before the attempt means
+ *  the next boot can say what was running when the device died. */
+static void probe_mark(const char *label) {
+    nvs_handle_t handle;
+    if (nvs_open("assist_dbg", NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    if (nvs_set_str(handle, "probe", label) == ESP_OK) {
+        (void)nvs_commit(handle);
+    }
+    nvs_close(handle);
+}
+
+typedef struct {
+    uint32_t rate;
+    esp_opus_enc_frame_duration_t frame;  /**< Enum, not milliseconds. */
+    int application;
+    const char *label;
+} probe_cfg_t;
+
+/** Try every codec configuration this application could plausibly use and log
+ *  each result, so a crash can be pinned to one of them.
+ *
+ *  Synthetic PCM only: no microphone, no transport, no task plumbing. */
+esp_err_t app_audio_bridge_probe_matrix(void) {
+    /* The vendor's own test uses AUDIO mode, so that runs first: if it works,
+     * the fault is in the VOIP/hybrid path this application chose. */
+    static const probe_cfg_t cfgs[] = {
+        {16000, ESP_OPUS_ENC_FRAME_DURATION_20_MS, ESP_OPUS_ENC_APPLICATION_AUDIO,
+         "16k/20/AUDIO"},
+        {16000, ESP_OPUS_ENC_FRAME_DURATION_20_MS, ESP_OPUS_ENC_APPLICATION_VOIP,
+         "16k/20/VOIP"},
+        {16000, ESP_OPUS_ENC_FRAME_DURATION_60_MS, ESP_OPUS_ENC_APPLICATION_AUDIO,
+         "16k/60/AUDIO"},
+        {8000, ESP_OPUS_ENC_FRAME_DURATION_20_MS, ESP_OPUS_ENC_APPLICATION_VOIP,
+         "8k/20/VOIP"},
+        {24000, ESP_OPUS_ENC_FRAME_DURATION_20_MS, ESP_OPUS_ENC_APPLICATION_AUDIO,
+         "24k/20/AUDIO"},
+    };
+    const int total = (int)(sizeof(cfgs) / sizeof(cfgs[0]));
+    int start = 0;
+    nvs_handle_t reader;
+    if (nvs_open("assist_dbg", NVS_READWRITE, &reader) == ESP_OK) {
+        int32_t saved = 0;
+        if (nvs_get_i32(reader, "probe_idx", &saved) == ESP_OK && saved >= 0 && saved < total) {
+            start = (int)saved;
+        }
+        nvs_close(reader);
+    }
+    ESP_LOGI(TAG, "probe matrix from index %d of %d", start, total);
+    for (int i = start; i < total; ++i) {
+        const probe_cfg_t *c = &cfgs[i];
+        /* Advance the cursor before the attempt: a crash here must not trap the
+         * device in a reboot loop on the same configuration. */
+        nvs_handle_t cursor;
+        if (nvs_open("assist_dbg", NVS_READWRITE, &cursor) == ESP_OK) {
+            (void)nvs_set_i32(cursor, "probe_idx", i + 1);
+            (void)nvs_commit(cursor);
+            nvs_close(cursor);
+        }
+        probe_mark(c->label);
+        const uint32_t samples = c->rate * (c->frame == ESP_OPUS_ENC_FRAME_DURATION_60_MS
+                                                ? 60U
+                                                : 20U) /
+                                1000U;
+        ESP_LOGI(TAG, "probe %s: open (samples=%u)", c->label, (unsigned)samples);
+
+        esp_opus_enc_config_t cfg = ESP_OPUS_ENC_CONFIG_DEFAULT();
+        cfg.sample_rate = (int)c->rate;
+        cfg.channel = ESP_AUDIO_MONO;
+        cfg.bits_per_sample = ESP_AUDIO_BIT16;
+        cfg.bitrate = 90000;
+        cfg.frame_duration = c->frame;
+        cfg.application_mode = c->application;
+        void *enc = NULL;
+        esp_audio_err_t err = esp_opus_enc_open(&cfg, sizeof(cfg), &enc);
+        if (err != ESP_AUDIO_ERR_OK || enc == NULL) {
+            ESP_LOGW(TAG, "probe %s: open failed (%d)", c->label, err);
+            continue;
+        }
+        int in_size = 0, out_size = 0;
+        esp_opus_enc_get_frame_size(enc, &in_size, &out_size);
+        ESP_LOGI(TAG, "probe %s: opened in=%d out=%d", c->label, in_size, out_size);
+
+        const size_t pcm_bytes = (size_t)samples * sizeof(int16_t);
+        int16_t *pcm = heap_caps_malloc(pcm_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        uint8_t *out = heap_caps_malloc(OPUS_MAX_PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (pcm == NULL || out == NULL) {
+            heap_caps_free(pcm);
+            heap_caps_free(out);
+            (void)esp_opus_enc_close(enc);
+            ESP_LOGW(TAG, "probe %s: buffer allocation failed", c->label);
+            continue;
+        }
+        for (uint32_t s = 0; s < samples; ++s) {
+            const int32_t phase = (int32_t)(s % 40);
+            pcm[s] = (int16_t)((phase < 20 ? phase : 40 - phase) * 100 - 2000);
+        }
+        esp_audio_enc_in_frame_t in_frame = {.buffer = (uint8_t *)pcm, .len = (uint32_t)pcm_bytes};
+        esp_audio_enc_out_frame_t out_frame = {
+            .buffer = out,
+            .len = OPUS_MAX_PACKET_BYTES,
+            .encoded_bytes = 0,
+            .pts = 0,
+        };
+        const esp_audio_err_t rc = esp_opus_enc_process(enc, &in_frame, &out_frame);
+        ESP_LOGI(TAG, "probe %s: encode=%d bytes=%u", c->label, rc,
+                 (unsigned)out_frame.encoded_bytes);
+        heap_caps_free(pcm);
+        heap_caps_free(out);
+        (void)esp_opus_enc_close(enc);
+    }
+    probe_mark("matrix done");
+    ESP_LOGI(TAG, "probe matrix finished");
+    return ESP_OK;
 }
 
 esp_err_t app_audio_bridge_loopback_once(void) {    if (!s_bridge.initialized) {

@@ -92,6 +92,8 @@ static struct {
  *
  *  The cloud session itself is unaffected: MQTT control, the MCP handshake and
  *  the encrypted UDP channel all work with this off. */
+/** Run the codec probe matrix at boot instead of the normal flow. */
+#define APP_AUDIO_PROBE 0
 #define APP_AUDIO_ENABLE 0
 #define APP_AUDIO_UPLINK_AUTOSTART 0
 /** Picker housekeeping period. Short so a CHANGE WIFI tap is serviced quickly;
@@ -175,6 +177,12 @@ static void breadcrumb_report(void) {
     if (nvs_get_str(handle, "phase", value, &size) == ESP_OK) {
         ESP_LOGW(TAG, "previous run reached: %s", value);
         (void)nvs_erase_key(handle, "phase");
+        (void)nvs_commit(handle);
+    }
+    size = sizeof(value);
+    if (nvs_get_str(handle, "probe", value, &size) == ESP_OK) {
+        ESP_LOGW(TAG, "previous codec probe: %s", value);
+        (void)nvs_erase_key(handle, "probe");
         (void)nvs_commit(handle);
     }
     nvs_close(handle);
@@ -798,6 +806,12 @@ static void assistant_task(void *arg) {
     (void)arg;
     breadcrumb_report();
     set_state(APP_AS_BOOT, "Starting");
+#if APP_AUDIO_PROBE
+    /* Codec probe runs before Wi-Fi so a crash cannot be blamed on the network
+     * and the next boot can report which configuration killed it. */
+    set_status("Probing codec");
+    (void)app_audio_bridge_probe_matrix();
+#endif
 
     /* P2: wait for station connectivity (user may need to provision first).
      *
