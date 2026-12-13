@@ -78,12 +78,6 @@ static struct {
  *  present pipeline on the other core is not competing with Opus work. */
 #define APP_AUDIO_CORE 0
 
-/** Mouth toggle period while speaking. The compositor renders a few frames per
- *  second, so swapping one sprite at this rate is what reads as speech; a
- *  per-frame animation would need more frames than the partition can hold. */
-#define APP_MOUTH_TOGGLE_MS 180
-/** Mouth task stack: flips one visibility bind, no codec work. */
-#define APP_MOUTH_TASK_STACK 4096
 
 /** Start one listening turn automatically when the audio channel opens.
  *
@@ -203,7 +197,6 @@ static void breadcrumb_report(void) {
 static QueueHandle_t s_play_queue;
 static void audio_playback_task(void *arg);
 static void audio_uplink_task(void *arg);
-static void mouth_anim_task(void *arg);
 
 /** UI sink for the shared assistant state. This is the only place the status
  *  label is written, so every task's transition lands on the screen whether it
@@ -638,13 +631,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                     ESP_LOGE(TAG, "audio_up task creation failed");
                 }
 #endif
-                /* Small stack in internal RAM: this task only flips one bind. */
-                if (xTaskCreatePinnedToCore(mouth_anim_task, "mouth",
-                                            APP_MOUTH_TASK_STACK, NULL,
-                                            APP_AUDIO_TASK_PRIO, NULL,
-                                            APP_AUDIO_CORE) != pdPASS) {
-                    ESP_LOGE(TAG, "mouth task creation failed");
-                }
+
             }
 #endif
             break;
@@ -759,31 +746,6 @@ static void on_wifi_event(app_wifi_prov_event_t event, const char *data, void *c
 }
 
 #if APP_AUDIO_ENABLE
-
-/** Open and close the avatar's mouth while the assistant speaks.
- *
- *  Runs on its own small task: it only flips one visibility bind, so it needs
- *  none of the audio task's stack. */
-static void mouth_anim_task(void *arg) {
-    (void)arg;
-    bool open = false;
-    for (;;) {
-        const bool speaking = app_assistant_state_get() == APP_AS_SPEAKING;
-        if (speaking) {
-            open = !open;
-            if (application.status_ui != NULL) {
-                (void)app_status_ui_set_mouth_open(application.status_ui, open);
-            }
-        } else if (open) {
-            /* Close once the turn ends, otherwise the avatar stays mid-word. */
-            open = false;
-            if (application.status_ui != NULL) {
-                (void)app_status_ui_set_mouth_open(application.status_ui, false);
-            }
-        }
-        vTaskDelay(pdMS_TO_TICKS(APP_MOUTH_TOGGLE_MS));
-    }
-}
 
 /** Downlink: decode and play frames the transport delivered.
  *

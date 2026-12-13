@@ -33,20 +33,6 @@
       "bg_color": "#F6F6F3"
     },
     {
-      "type": "image",
-      "parent": 0,
-      "name": "mouth_open",
-      "x": 199,
-      "y": 166,
-      "w": 76,
-      "h": 44,
-      "image": "mouth_open.png",
-      "fit": "stretch",
-      "hidden": true,
-      "bind": "mouth_open_visible",
-      "bind_target": "visible"
-    },
-    {
       "type": "label",
       "parent": 0,
       "x": 30,
