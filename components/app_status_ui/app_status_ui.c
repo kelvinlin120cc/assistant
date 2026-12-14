@@ -214,24 +214,30 @@ esp_err_t app_status_ui_show_page(app_status_ui_handle_t h, app_status_page_t pa
     return ESP_OK;
 }
 
-/** List binder: fill one transcript row from the shared chat log.
- *
- *  Runs on the render task. The log is read-only from here; entries are copied
- *  by the MQTT task under its own lock. */
-static gsp_err_t bind_chat_row(esp_gsp_handle_t gsp, esp_gsp_row_t row,
-                               uint32_t item_index, void *user_ctx) {
+/* The built-in message_list component lays out incoming (agent, left) and
+ * outgoing (user, right) bubbles itself; these callbacks only publish the
+ * borrowed text view from the chat log. They run on the render task, where the
+ * log is read-only (the MQTT task owns writes under its own lock). */
+static uint32_t chat_message_count(void *user_ctx) {
     (void)user_ctx;
-    const app_chat_entry_t *entry = app_chat_log_get(item_index);
-    if (entry == NULL) {
-        return ESP_GSP_OK;
+    return (uint32_t)app_chat_log_count();
+}
+
+static bool chat_message_get(void *user_ctx, uint32_t index,
+                             esp_gsp_message_t *out) {
+    (void)user_ctx;
+    const app_chat_entry_t *entry = app_chat_log_get(index);
+    if (entry == NULL || out == NULL) {
+        return false;
     }
-    gsp_err_t err = gsp_assistant_status_chat_row_row_set_chat_who_text(
-        gsp, row, entry->speaker == APP_CHAT_USER ? "我" : "小智");
-    if (err != ESP_GSP_OK) {
-        return err;
-    }
-    return gsp_assistant_status_chat_row_row_set_chat_body_text(
-        gsp, row, entry->text);
+    memset(out, 0, sizeof(*out));
+    out->id = index + 1;
+    out->revision = 1;
+    out->direction = entry->speaker == APP_CHAT_USER
+                         ? ESP_GSP_MESSAGE_OUTGOING
+                         : ESP_GSP_MESSAGE_INCOMING;
+    out->text = entry->text;
+    return true;
 }
 
 esp_err_t app_status_ui_set_chat_messages(app_status_ui_handle_t h) {
@@ -239,10 +245,20 @@ esp_err_t app_status_ui_set_chat_messages(app_status_ui_handle_t h) {
         return ESP_ERR_INVALID_ARG;
     }
     /* Bind once the scene owns the list. Re-binding every refresh would leak
-     * list slots; the WiFi picker learned this the hard way. */
+     * list slots; the WiFi picker learned this the hard way. The source is
+     * static because GSP copies it on bind; callbacks borrow chat-log views. */
     static esp_gsp_list_t chat_list = ESP_GSP_LIST_NONE;
     if (chat_list == ESP_GSP_LIST_NONE) {
-        chat_list = gsp_assistant_status_chat_list_bind(h->ui, bind_chat_row, h);
+        static const esp_gsp_message_source_t source = {
+            .struct_size = sizeof(source),
+            .count = chat_message_count,
+            .get = chat_message_get,
+            .decorate = NULL,
+            .user_ctx = NULL,
+            .flags = 0,
+        };
+        chat_list = esp_gsp_message_list_bind_component(
+            h->ui, GSP_ASSISTANT_STATUS_OBJ_KEY_CHAT_LIST, &source);
         if (chat_list == ESP_GSP_LIST_NONE) {
             return ESP_FAIL;
         }
@@ -250,11 +266,9 @@ esp_err_t app_status_ui_set_chat_messages(app_status_ui_handle_t h) {
     const size_t total = app_chat_log_count();
     (void)esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_CHAT_EMPTY_VISIBLE,
                               total == 0);
-    const esp_err_t terr = esp_gsp_list_set_total(h->ui, chat_list, (uint32_t)total);
-    const esp_err_t rerr = esp_gsp_list_refresh(h->ui, chat_list);
-    if (terr != ESP_OK || rerr != ESP_OK) {
-        ESP_LOGE(TAG, "chat list update failed: total=%s refresh=%s",
-                 esp_err_to_name(terr), esp_err_to_name(rerr));
+    const esp_err_t err = esp_gsp_message_list_changed(h->ui, chat_list, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "chat message list update failed: %s", esp_err_to_name(err));
         return ESP_FAIL;
     }
     return ESP_OK;
