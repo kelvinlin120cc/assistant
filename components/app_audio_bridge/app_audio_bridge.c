@@ -750,3 +750,32 @@ void app_audio_bridge_deinit(void) {
     if (s_bridge.stats_lock) vSemaphoreDelete(s_bridge.stats_lock);
     memset(&s_bridge, 0, sizeof(s_bridge));
 }
+
+
+esp_err_t app_audio_bridge_set_volume(int volume) {
+    if (!s_bridge.initialized || s_bridge.spk == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (volume < 0) {
+        volume = 0;
+    } else if (volume > 100) {
+        volume = 100;
+    }
+    const int ret = esp_codec_dev_set_out_vol(s_bridge.spk, volume);
+    if (ret != ESP_CODEC_DEV_OK) {
+        ESP_LOGE(TAG, "set volume failed (codec err=%d)", ret);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+int app_audio_bridge_get_volume(void) {
+    if (!s_bridge.initialized || s_bridge.spk == NULL) {
+        return 0;
+    }
+    int volume = 0;
+    if (esp_codec_dev_get_out_vol(s_bridge.spk, &volume) != ESP_CODEC_DEV_OK) {
+        return 0;
+    }
+    return volume;
+}

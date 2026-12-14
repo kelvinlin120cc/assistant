@@ -214,54 +214,49 @@ esp_err_t app_status_ui_show_page(app_status_ui_handle_t h, app_status_page_t pa
     return ESP_OK;
 }
 
+/** List binder: fill one transcript row from the shared chat log.
+ *
+ *  Runs on the render task. The log is read-only from here; entries are copied
+ *  by the MQTT task under its own lock. */
+static gsp_err_t bind_chat_row(esp_gsp_handle_t gsp, esp_gsp_row_t row,
+                               uint32_t item_index, void *user_ctx) {
+    (void)user_ctx;
+    const app_chat_entry_t *entry = app_chat_log_get(item_index);
+    if (entry == NULL) {
+        return ESP_GSP_OK;
+    }
+    gsp_err_t err = gsp_assistant_status_chat_row_row_set_chat_who_text(
+        gsp, row, entry->speaker == APP_CHAT_USER ? "我" : "小智");
+    if (err != ESP_GSP_OK) {
+        return err;
+    }
+    return gsp_assistant_status_chat_row_row_set_chat_body_text(
+        gsp, row, entry->text);
+}
+
 esp_err_t app_status_ui_set_chat_messages(app_status_ui_handle_t h) {
     if (!h) {
         return ESP_ERR_INVALID_ARG;
     }
-    const size_t total = app_chat_log_count();
-    const size_t shown = total < 6 ? total : 6;
-    const size_t first = total - shown;   // newest six, oldest at the top
-
-    const uint16_t row_binds[6] = {
-        GSP_ASSISTANT_STATUS_BIND_CHAT_ROW0_VISIBLE,
-        GSP_ASSISTANT_STATUS_BIND_CHAT_ROW1_VISIBLE,
-        GSP_ASSISTANT_STATUS_BIND_CHAT_ROW2_VISIBLE,
-        GSP_ASSISTANT_STATUS_BIND_CHAT_ROW3_VISIBLE,
-        GSP_ASSISTANT_STATUS_BIND_CHAT_ROW4_VISIBLE,
-        GSP_ASSISTANT_STATUS_BIND_CHAT_ROW5_VISIBLE,
-    };
-    /* Use the generated object-key setter, the same one the working network
-     * card uses. The generic bind path reaches the same widget but did not
-     * shape CJK text correctly on the device. */
-    typedef esp_err_t (*text_setter_t)(esp_gsp_handle_t, const char *);
-    const text_setter_t text_setters[6] = {
-        gsp_assistant_status_chat_text0_set_text,
-        gsp_assistant_status_chat_text1_set_text,
-        gsp_assistant_status_chat_text2_set_text,
-        gsp_assistant_status_chat_text3_set_text,
-        gsp_assistant_status_chat_text4_set_text,
-        gsp_assistant_status_chat_text5_set_text,
-    };
-    const text_setter_t who_setters[6] = {
-        gsp_assistant_status_chat_who0_set_text,
-        gsp_assistant_status_chat_who1_set_text,
-        gsp_assistant_status_chat_who2_set_text,
-        gsp_assistant_status_chat_who3_set_text,
-        gsp_assistant_status_chat_who4_set_text,
-        gsp_assistant_status_chat_who5_set_text,
-    };
-    for (size_t row = 0; row < 6; ++row) {
-        const app_chat_entry_t *entry = row < shown ? app_chat_log_get(first + row) : NULL;
-        const bool visible = entry != NULL;
-        (void)esp_gsp_set_visible(h->ui, row_binds[row], visible);
-        if (entry != NULL) {
-            (void)text_setters[row](h->ui, entry->text);
-            (void)who_setters[row](h->ui,
-                                   entry->speaker == APP_CHAT_USER ? "我" : "小智");
+    /* Bind once the scene owns the list. Re-binding every refresh would leak
+     * list slots; the WiFi picker learned this the hard way. */
+    static esp_gsp_list_t chat_list = ESP_GSP_LIST_NONE;
+    if (chat_list == ESP_GSP_LIST_NONE) {
+        chat_list = gsp_assistant_status_chat_list_bind(h->ui, bind_chat_row, h);
+        if (chat_list == ESP_GSP_LIST_NONE) {
+            return ESP_FAIL;
         }
     }
+    const size_t total = app_chat_log_count();
     (void)esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_CHAT_EMPTY_VISIBLE,
-                              shown == 0);
+                              total == 0);
+    const esp_err_t terr = esp_gsp_list_set_total(h->ui, chat_list, (uint32_t)total);
+    const esp_err_t rerr = esp_gsp_list_refresh(h->ui, chat_list);
+    if (terr != ESP_OK || rerr != ESP_OK) {
+        ESP_LOGE(TAG, "chat list update failed: total=%s refresh=%s",
+                 esp_err_to_name(terr), esp_err_to_name(rerr));
+        return ESP_FAIL;
+    }
     return ESP_OK;
 }
 
@@ -273,6 +268,23 @@ bool app_status_ui_is_chat_event(const esp_gsp_event_t *event) {
 bool app_status_ui_is_chat_back_event(const esp_gsp_event_t *event) {
     return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
            gsp_assistant_status_event_is_on_chat_back(event);
+}
+
+bool app_status_ui_is_chat_mic_event(const esp_gsp_event_t *event) {
+    return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
+           gsp_assistant_status_event_is_on_chat_mic(event);
+}
+
+esp_err_t app_status_ui_set_chat_mic_active(app_status_ui_handle_t h, bool active) {
+    if (!h) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_gsp_err_t err = esp_gsp_set_visible(
+        h->ui, GSP_ASSISTANT_STATUS_BIND_CHAT_MIC_ACTIVE_VISIBLE, active);
+    if (err == ESP_GSP_OK) {
+        err = esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_CHAT_MIC_IDLE_VISIBLE, !active);
+    }
+    return err == ESP_GSP_OK ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t app_status_ui_set_mic_active(app_status_ui_handle_t h, bool active) {

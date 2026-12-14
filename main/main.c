@@ -145,6 +145,7 @@ static volatile bool s_chat_visible;
  *  The GSP callback runs on the render task, so it may only set flags. */
 static volatile bool s_chat_pending;
 static volatile bool s_chat_back_pending;
+static volatile bool s_chat_mic_pending;
 static volatile bool s_settings_pending;
 static volatile bool s_back_pending;
 static volatile bool s_mic_pending;
@@ -473,6 +474,10 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
         s_chat_back_pending = true;
         return;
     }
+    if (app_status_ui_is_chat_mic_event(event)) {
+        s_chat_mic_pending = true;
+        return;
+    }
     if (app_status_ui_is_settings_event(event)) {
         s_settings_pending = true;
         return;
@@ -689,18 +694,33 @@ static void wifi_picker_task(void *arg) {
 
 
 
+
         if (s_chat_pending) {
             s_chat_pending = false;
             if (application.status_ui != NULL) {
+                /* Every visit starts a fresh transcript with the mic already on. */
+                app_chat_log_clear();
                 s_chat_visible = true;
                 (void)app_status_ui_set_chat_messages(application.status_ui);
                 (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_CHAT);
+#if APP_AUDIO_ENABLE
+                (void)app_status_ui_set_chat_mic_active(application.status_ui, true);
+                if (!s_conversation_active) {
+                    start_conversation();
+                }
+#endif
             }
         }
         if (s_chat_back_pending) {
             s_chat_back_pending = false;
             if (application.status_ui != NULL) {
                 s_chat_visible = false;
+#if APP_AUDIO_ENABLE
+                if (s_conversation_active) {
+                    stop_conversation(true);
+                }
+                (void)app_status_ui_set_chat_mic_active(application.status_ui, false);
+#endif
                 (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
             }
         }
@@ -733,6 +753,14 @@ static void wifi_picker_task(void *arg) {
         if (s_mic_pending) {
             s_mic_pending = false;
             toggle_conversation();
+        }
+        if (s_chat_mic_pending) {
+            s_chat_mic_pending = false;
+            toggle_conversation();
+            if (application.status_ui != NULL) {
+                (void)app_status_ui_set_chat_mic_active(application.status_ui,
+                                                        s_conversation_active);
+            }
         }
 #endif
         if (s_picker_back_pending) {

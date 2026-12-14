@@ -29,7 +29,7 @@
       "h": 44,
       "text": "选择网络",
       "font_size": 26,
-      "font": "fonts/NotoSansSC-Bold-subset.ttf",
+      "font": "fonts/NotoSansSC-Regular-subset.ttf",
       "fg_color": "#101010"
     },
     {
@@ -188,7 +188,7 @@
       "h": 44,
       "text": "密码",
       "font_size": 26,
-      "font": "fonts/NotoSansSC-Bold-subset.ttf",
+      "font": "fonts/NotoSansSC-Regular-subset.ttf",
       "fg_color": "#101010"
     },
     {

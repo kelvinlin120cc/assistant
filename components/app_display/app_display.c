@@ -5,6 +5,8 @@
 #include "bsp/esp_mosaico.h"
 #include "esp_check.h"
 #include "esp_log.h"
+
+#include "app_audio_bridge.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "gsp_board";
@@ -77,6 +79,43 @@ static esp_err_t board_touch_init(esp_lcd_touch_handle_t *out_touch)
     return ESP_OK;
 }
 
+/* Left-edge volume gesture. GSP owns the touch interrupt callback, but
+ * esp_lcd_touch also calls process_coordinates on every read and GSP leaves it
+ * alone, so this is the one safe hook for watching raw touches without taking
+ * input away from the scene. A drag starting in the left 60px changes volume:
+ * moving up raises it, down lowers it, 12px per step. */
+static bool s_vol_gesture_active;
+static uint16_t s_vol_gesture_y;
+static int s_vol_gesture_base;
+
+static void volume_gesture_coordinates(esp_lcd_touch_handle_t tp, uint16_t *x,
+                                       uint16_t *y, uint16_t *strength,
+                                       uint8_t *point_num, uint8_t max_point_num) {
+    (void)tp; (void)strength; (void)max_point_num;
+    if (point_num == NULL || *point_num == 0) {
+        s_vol_gesture_active = false;
+        return;
+    }
+    const uint16_t px = x[0];
+    const uint16_t py = y[0];
+    if (px >= 60) { s_vol_gesture_active = false; return; }
+    if (!s_vol_gesture_active) {
+        s_vol_gesture_active = true;
+        s_vol_gesture_y = py;
+        s_vol_gesture_base = app_audio_bridge_get_volume();
+        return;
+    }
+    const int delta = (int)s_vol_gesture_y - (int)py;
+    if (delta >= 12 || delta <= -12) {
+        s_vol_gesture_base += delta / 12;
+        if (s_vol_gesture_base < 0) s_vol_gesture_base = 0;
+        if (s_vol_gesture_base > 100) s_vol_gesture_base = 100;
+        s_vol_gesture_y = py;
+        (void)app_audio_bridge_set_volume(s_vol_gesture_base);
+        ESP_LOGI(TAG, "volume gesture -> %d%%", s_vol_gesture_base);
+    }
+}
+
 esp_err_t app_display_init(esp_gsp_esp_lcd_config_t *out_config)
 {
     ESP_RETURN_ON_FALSE(out_config != NULL, ESP_ERR_INVALID_ARG, TAG, "output is null");
@@ -95,6 +134,9 @@ esp_err_t app_display_init(esp_gsp_esp_lcd_config_t *out_config)
     };
     ESP_RETURN_ON_ERROR(board_display_init(&config.display), TAG, "display initialization");
     ESP_RETURN_ON_ERROR(board_touch_init(&config.touch), TAG, "touch initialization");
+    if (config.touch != NULL) {
+        config.touch->config.process_coordinates = volume_gesture_coordinates;
+    }
     *out_config = config;
     return ESP_OK;
 }

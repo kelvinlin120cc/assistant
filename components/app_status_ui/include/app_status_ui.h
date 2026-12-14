@@ -71,6 +71,7 @@ esp_err_t app_status_ui_set_activation(app_status_ui_handle_t h,
 /** Refresh the chat transcript from app_chat_log. Show the newest entries at
  *  the bottom, oldest at the top; rows without a message are hidden. */
 esp_err_t app_status_ui_set_chat_messages(app_status_ui_handle_t h);
+esp_err_t app_status_ui_set_chat_mic_active(app_status_ui_handle_t h, bool active);
 
 /** Reflect whether a conversation is running by swapping the microphone icon.
  *
@@ -88,6 +89,7 @@ bool app_status_ui_is_back_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_mic_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_chat_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_chat_back_event(const esp_gsp_event_t *event);
+bool app_status_ui_is_chat_mic_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_wifi_card_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_retry_event(const esp_gsp_event_t *event);
 

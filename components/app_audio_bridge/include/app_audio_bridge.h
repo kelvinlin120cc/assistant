@@ -73,6 +73,13 @@ esp_err_t app_audio_bridge_probe_libopus(void);
 /** Copy the latest latency/throughput stats (thread-safe snapshot). */
 esp_err_t app_audio_bridge_get_stats(app_audio_bridge_stats_t *out);
 
+/** Set the speaker output volume, 0 (mute) .. 100 (max). Values outside the
+ *  range are clamped. The codec keeps the setting until the next reboot. */
+esp_err_t app_audio_bridge_set_volume(int volume);
+
+/** Current speaker output volume, 0..100. */
+int app_audio_bridge_get_volume(void);
+
 /** Release all owned handles. Idempotent. */
 void app_audio_bridge_deinit(void);
 
