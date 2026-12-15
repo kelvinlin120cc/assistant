@@ -18,6 +18,11 @@
 
 static const char *TAG = "app_status_ui";
 
+/* Embedded by app_status_ui/CMakeLists.txt. The UI may keep borrowing these
+ * bytes for its whole lifetime, so they live in application rodata. */
+extern const uint8_t _binary_assistant_chat_font_start[];
+extern const uint8_t _binary_assistant_chat_font_end[];
+
 /* Signal bar colours: the scene is RGB565, so the runtime colour setter takes a
  * native value. The RGB888 helper converts, which keeps this file free of pixel
  * format details. */
@@ -38,7 +43,17 @@ esp_err_t app_status_ui_open_bundle(esp_gsp_config_t *out_config) {
     if (!out_config) {
         return ESP_ERR_INVALID_ARG;
     }
-    return ui_bundle_open(out_config);
+    esp_err_t err = ui_bundle_open(out_config);
+    if (err != ESP_OK) {
+        return err;
+    }
+    /* Runtime chat text can contain any Chinese the server sends. The baked
+     * GSP font packs cover only the authored corpus; let FreeType rasterize
+     * every other glyph from this static fallback. */
+    out_config->ttf = _binary_assistant_chat_font_start;
+    out_config->ttf_size = (size_t)(_binary_assistant_chat_font_end -
+                                    _binary_assistant_chat_font_start);
+    return ESP_OK;
 }
 
 esp_err_t app_status_ui_create(esp_gsp_handle_t ui, app_status_ui_handle_t *out) {
@@ -214,30 +229,26 @@ esp_err_t app_status_ui_show_page(app_status_ui_handle_t h, app_status_page_t pa
     return ESP_OK;
 }
 
-/* The built-in message_list component lays out incoming (agent, left) and
- * outgoing (user, right) bubbles itself; these callbacks only publish the
- * borrowed text view from the chat log. They run on the render task, where the
- * log is read-only (the MQTT task owns writes under its own lock). */
-static uint32_t chat_message_count(void *user_ctx) {
+/** List binder: fill one transcript row from the shared chat log.
+ *
+ *  Runs on the render task. The log is read-only from here; entries are copied
+ *  by the MQTT task under its own lock. The authored corpus in the row template
+ *  is what bakes Chinese glyphs into the compiled font resource; gspc 0.6.1
+ *  does not bake them from a runtime-bound text slot's charset declaration. */
+static gsp_err_t bind_chat_row(esp_gsp_handle_t gsp, esp_gsp_row_t row,
+                               uint32_t item_index, void *user_ctx) {
     (void)user_ctx;
-    return (uint32_t)app_chat_log_count();
-}
-
-static bool chat_message_get(void *user_ctx, uint32_t index,
-                             esp_gsp_message_t *out) {
-    (void)user_ctx;
-    const app_chat_entry_t *entry = app_chat_log_get(index);
-    if (entry == NULL || out == NULL) {
-        return false;
+    const app_chat_entry_t *entry = app_chat_log_get(item_index);
+    if (entry == NULL) {
+        return ESP_GSP_OK;
     }
-    memset(out, 0, sizeof(*out));
-    out->id = index + 1;
-    out->revision = 1;
-    out->direction = entry->speaker == APP_CHAT_USER
-                         ? ESP_GSP_MESSAGE_OUTGOING
-                         : ESP_GSP_MESSAGE_INCOMING;
-    out->text = entry->text;
-    return true;
+    gsp_err_t err = gsp_assistant_status_chat_row_row_set_chat_who_text(
+        gsp, row, entry->speaker == APP_CHAT_USER ? "我" : "小智");
+    if (err != ESP_GSP_OK) {
+        return err;
+    }
+    return gsp_assistant_status_chat_row_row_set_chat_body_text(
+        gsp, row, entry->text);
 }
 
 esp_err_t app_status_ui_set_chat_messages(app_status_ui_handle_t h) {
@@ -245,30 +256,22 @@ esp_err_t app_status_ui_set_chat_messages(app_status_ui_handle_t h) {
         return ESP_ERR_INVALID_ARG;
     }
     /* Bind once the scene owns the list. Re-binding every refresh would leak
-     * list slots; the WiFi picker learned this the hard way. The source is
-     * static because GSP copies it on bind; callbacks borrow chat-log views. */
+     * list slots; the WiFi picker learned this the hard way. */
     static esp_gsp_list_t chat_list = ESP_GSP_LIST_NONE;
     if (chat_list == ESP_GSP_LIST_NONE) {
-        static const esp_gsp_message_source_t source = {
-            .struct_size = sizeof(source),
-            .count = chat_message_count,
-            .get = chat_message_get,
-            .decorate = NULL,
-            .user_ctx = NULL,
-            .flags = 0,
-        };
-        chat_list = esp_gsp_message_list_bind_component(
-            h->ui, GSP_ASSISTANT_STATUS_OBJ_KEY_CHAT_LIST, &source);
+        chat_list = gsp_assistant_status_chat_list_bind(h->ui, bind_chat_row, h);
         if (chat_list == ESP_GSP_LIST_NONE) {
             return ESP_FAIL;
         }
     }
     const size_t total = app_chat_log_count();
     (void)esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_CHAT_EMPTY_VISIBLE,
-                              total == 0);
-    const esp_err_t err = esp_gsp_message_list_changed(h->ui, chat_list, 0);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "chat message list update failed: %s", esp_err_to_name(err));
+                               total == 0);
+    const esp_err_t terr = esp_gsp_list_set_total(h->ui, chat_list, (uint32_t)total);
+    const esp_err_t rerr = esp_gsp_list_refresh(h->ui, chat_list);
+    if (terr != ESP_OK || rerr != ESP_OK) {
+        ESP_LOGE(TAG, "chat list update failed: total=%s refresh=%s",
+                 esp_err_to_name(terr), esp_err_to_name(rerr));
         return ESP_FAIL;
     }
     return ESP_OK;
