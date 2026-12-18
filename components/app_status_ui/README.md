@@ -3,13 +3,13 @@
 Compiled GSP screens for the voice assistant: home, settings, activation, the
 Wi-Fi picker hand-off and the live chat transcript. The composition root owns
 these pages and switches between them; this component owns the scene, the
-status text and the chat list rows.
+status text and the chat transcript.
 
 ## Dependencies
 
 - `esp-gsp` 1.5.1, scene compiled by `mosaico_gsp_add_ui_bundle`.
-- `app_chat_log` for the chat transcript; the list binder reads it on the
-  render task while the MQTT task owns writes under its own lock.
+- `app_chat_log` for the chat transcript; the `message_list` source reads it
+  on the render task while the MQTT task owns writes under its own lock.
 - FreeType (`gsp_enable_freetype()`) with the static
   `ui/fonts/NotoSansSC-Regular-dynamic.ttf` embedded in application rodata.
   Runtime chat text can contain any Chinese character, so the compiled glyph
@@ -27,7 +27,10 @@ root owns the `esp_gsp_handle_t`. `app_status_ui_open_bundle()` is passed the
 `esp_gsp_config_t` filled by the bundle and adds the embedded fallback font
 before `esp_gsp_esp_lcd_start()` consumes it.
 
-`chat_row` is a compiled list template whose authored text contains the
-common-character corpus. `gspc` 0.6.1 bakes glyphs into that template from its
-static text, not from a runtime-bound charset declaration; FreeType covers the
-characters outside the corpus.
+`chat_list` is a `message_list` with outgoing user bubbles on the right and
+incoming assistant text on the left. Its compiled font pack carries the
+common-character corpus; FreeType covers characters outside the corpus. An
+opaque `background_color` and `incoming_color` matching the page background
+are required; fully transparent colors suppress bubble painting in GSP 1.5.1.
+The page opens with the conversation mic off; the composition root toggles the
+turn and mirrors its state to the bottom mic control.

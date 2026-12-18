@@ -400,6 +400,7 @@ static void start_conversation(void) {
     s_conversation_active = true;
     if (application.status_ui != NULL) {
         (void)app_status_ui_set_mic_active(application.status_ui, true);
+        (void)app_status_ui_set_chat_mic_active(application.status_ui, true);
     }
     if (xTaskCreatePinnedToCoreWithCaps(audio_uplink_task, "audio_up",
                                         APP_AUDIO_TASK_STACK, NULL,
@@ -409,6 +410,7 @@ static void start_conversation(void) {
         s_conversation_active = false;
         if (application.status_ui != NULL) {
             (void)app_status_ui_set_mic_active(application.status_ui, false);
+            (void)app_status_ui_set_chat_mic_active(application.status_ui, false);
         }
         set_state(APP_AS_ERROR, "Mic unavailable");
     }
@@ -420,6 +422,7 @@ static void stop_conversation(bool interrupt) {
     s_conversation_active = false;
     if (application.status_ui != NULL) {
         (void)app_status_ui_set_mic_active(application.status_ui, false);
+        (void)app_status_ui_set_chat_mic_active(application.status_ui, false);
     }
     if (interrupt && was_active) {
         ESP_LOGI(TAG, "conversation interrupted by the microphone");
@@ -698,17 +701,19 @@ static void wifi_picker_task(void *arg) {
         if (s_chat_pending) {
             s_chat_pending = false;
             if (application.status_ui != NULL) {
-                /* Every visit starts a fresh transcript with the mic already on. */
+                /* Every visit starts a fresh transcript with the mic off. The
+                 * bottom control is a toggle and the server's TTS stop turns it
+                 * back off, so entering the page must not start a turn. */
+#if APP_AUDIO_ENABLE
+                if (s_conversation_active) {
+                    stop_conversation(true);
+                }
+                (void)app_status_ui_set_chat_mic_active(application.status_ui, false);
+#endif
                 app_chat_log_clear();
                 s_chat_visible = true;
                 (void)app_status_ui_set_chat_messages(application.status_ui);
                 (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_CHAT);
-#if APP_AUDIO_ENABLE
-                (void)app_status_ui_set_chat_mic_active(application.status_ui, true);
-                if (!s_conversation_active) {
-                    start_conversation();
-                }
-#endif
             }
         }
         if (s_chat_back_pending) {
