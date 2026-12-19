@@ -36,7 +36,13 @@ The template's dynamic bubble ranges must match the list configuration
 must be a sibling of the bubble in row coordinates whose clip width spans the
 row (x 15, width 394); nesting it in the bubble or clipping it to the bubble
 width pushes outgoing glyphs off-screen. Its compiled font pack carries the
-common-character corpus; FreeType covers characters outside the corpus. An
+common-character corpus; FreeType covers characters outside the corpus. Both
+paths must use the same font file/weight: the compiled glyph pack is baked at
+build time from the scene's `font` (currently `NotoSansSC-Regular-dynamic.ttf`,
+weight 400) while FreeType rasterizes out-of-corpus glyphs from the embedded
+`ttf` config with the same file. Using a different weight for the two (e.g. a
+Thin baked pack with a Regular fallback) makes out-of-corpus characters render
+visibly bolder than the rest of the sentence. An
 opaque `background_color` and `incoming_color` matching the page background
 are required; fully transparent colors suppress bubble painting in GSP 1.5.1.
 The page opens with the conversation mic off; the composition root toggles the
