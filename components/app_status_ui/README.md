@@ -27,8 +27,15 @@ root owns the `esp_gsp_handle_t`. `app_status_ui_open_bundle()` is passed the
 `esp_gsp_config_t` filled by the bundle and adds the embedded fallback font
 before `esp_gsp_esp_lcd_start()` consumes it.
 
-`chat_list` is a `message_list` with outgoing user bubbles on the right and
-incoming assistant text on the left. Its compiled font pack carries the
+`chat_list` is a `message_list` using the scene's `chat_row` template: the
+speaker label sits outside the bubble on the same side as its text, and the
+outgoing/incoming bubble colors differ. `message_list` sets the bubble geometry
+and message text; the source's `decorate` callback fills the two label slots.
+The template's dynamic bubble ranges must match the list configuration
+(`bubble_x` 0..393, `bubble_w` 31..320, `bubble_h` 21..125), and `message_text`
+must be a sibling of the bubble in row coordinates whose clip width spans the
+row (x 15, width 394); nesting it in the bubble or clipping it to the bubble
+width pushes outgoing glyphs off-screen. Its compiled font pack carries the
 common-character corpus; FreeType covers characters outside the corpus. An
 opaque `background_color` and `incoming_color` matching the page background
 are required; fully transparent colors suppress bubble painting in GSP 1.5.1.

@@ -255,6 +255,26 @@ static bool chat_message_get(void *user_ctx, uint32_t index,
     return true;
 }
 
+/* The scene's chat_row template keeps the speaker label outside the bubble.
+ * message_list owns bubble geometry and message text; this callback selects the
+ * side's label while the other label is left empty. */
+static gsp_err_t chat_message_decorate(esp_gsp_handle_t gsp, esp_gsp_row_t row,
+                                       const esp_gsp_message_t *message,
+                                       void *user_ctx) {
+    (void)user_ctx;
+    if (message == NULL) {
+        return GSP_ERR_INVALID_ARG;
+    }
+    const bool outgoing = message->direction == ESP_GSP_MESSAGE_OUTGOING;
+    gsp_err_t err = gsp_assistant_status_chat_row_row_set_who_in_text(
+        gsp, row, outgoing ? "" : "小智");
+    if (err != GSP_OK) {
+        return err;
+    }
+    return gsp_assistant_status_chat_row_row_set_who_out_text(
+        gsp, row, outgoing ? "我" : "");
+}
+
 esp_err_t app_status_ui_set_chat_messages(app_status_ui_handle_t h) {
     if (!h) {
         return ESP_ERR_INVALID_ARG;
@@ -268,7 +288,7 @@ esp_err_t app_status_ui_set_chat_messages(app_status_ui_handle_t h) {
             .struct_size = sizeof(source),
             .count = chat_message_count,
             .get = chat_message_get,
-            .decorate = NULL,
+            .decorate = chat_message_decorate,
             .user_ctx = NULL,
             .flags = 0,
         };
