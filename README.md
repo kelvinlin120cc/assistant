@@ -1,83 +1,172 @@
-# ESP-Mosaico assistant
+# ESP-Mosaico assistant - xiaozhi
 
-Created with `python mosaico.py project init my_app`.
-The same GSP 1.5.1 scene and portable C UI run on PC and ESP-Mosaico.
+A voice-controlled digital-human assistant for ESP-Mosaico boards. Press the
+microphone, speak, and the on-device avatar listens through a real cloud LLM and
+answers with both synthesized speech and a live on-screen transcript. The GSP
+scene runs unchanged on PC and on ESP-Mosaico hardware.
 
-From the workspace root:
+[中文文档](README_CN.md)
+
+## 1. Features and experience
+
+### Home page
+
+![Home page](docs/images/home.png)
+
+The home page is intentionally minimal — only the elements you need to start a
+conversation:
+
+- **Avatar** — the digital-human portrait in the center.
+- **Settings (gear, bottom left)** — opens Wi-Fi status and the device code
+  needed to bind the assistant to xiaozhi.me. If Wi-Fi has not been configured,
+  tapping the gear goes straight to the hotspot picker.
+- **Microphone (center, bottom)** — starts a conversation. The icon turns orange
+  while the device is listening/responding; tap it again at any time to interrupt
+  the current turn (the pending reply is discarded and the session is aborted).
+- **Chat (bottom right)** — opens the live transcript page.
+
+No status text, codes or diagnostics clutter the home screen.
+
+### Live conversation page
+
+![Live conversation](docs/images/chat.png)
+
+Tapping the chat icon opens the real-time transcript:
+
+- Your speech is shown under **我** as it is recognized.
+- The assistant's reply appears under **小智** as it streams in, in Chinese or
+  English, with the same text that is being spoken aloud.
+- The transcript refreshes automatically while the page is open, so sentences
+  appear live without interaction.
+- The microphone button at the bottom toggles the turn on/off. A reply finishing
+  (the server's TTS stop) turns it off automatically.
+- **返回** returns to the home page and interrupts any active conversation.
+
+English speech is supported: recognized English and mixed Chinese/English text
+render correctly in the transcript.
+
+### How it works (brief)
+
+- Wi-Fi credentials are read from Vibe Mode's shared configuration through the
+  public `mosaico_shared_get()` API; secrets never enter source, build output or
+  logs. If no Wi-Fi is configured, the hotspot picker lets you join a network.
+- On first boot the device queries the xiaozhi OTA endpoint, shows a six-digit
+  activation code, and waits for you to bind it at xiaozhi.me. Once bound, the
+  cloud session stays alive across idle periods.
+- Control (MCP JSON-RPC, listen/abort, TTS state) runs over MQTT/TLS. Audio runs
+  separately over encrypted UDP (AES-128-CTR) with Opus frames at the sample rate
+  the server selects. See
+  [`PROTOCOL.md`](components/app_xiaozhi_client/PROTOCOL.md) for the verified wire
+  contract.
+- Application state (listening / thinking / speaking / idle) is centralized in
+  `app_assistant_state`, so the avatar and the audio pipeline never disagree
+  about the current phase.
+
+## 2. Flashing the firmware and configuring the device
+
+Everything runs from the ESP-Mosaico workspace root with Python 3.10+ and a
+device connected through the Mosaico Gateway. Use `python mosaico.py` for all
+device writes — do not run `idf.py flash`, `esptool` writes or ESP-Iris
+device-write commands directly.
+
+### 2.1 Prerequisites
+
+- An ESP-Mosaico board (ESP32-S31) with a display, microphone and speaker.
+- Python 3.10+, Git 2.28+, and ESP-IDF at the pinned commit
+  `7b9cc1ac79f865983f59bb8ff3ff43eb74ff1dbe`.
+- The workspace checked out and the device attached. Let the Gateway own the
+  device; never open USB/serial directly while it does.
+
+### 2.2 First install on a blank or unverified device
+
+Provision Vibe Mode (the retained maintenance firmware) first:
 
 ```sh
-python mosaico.py project sim --project projects/assistant --interactive
 python mosaico.py recover
+```
+
+`recover` writes the reviewed base firmware and verifies Vibe Mode is ready. It
+does not install this application yet.
+
+### 2.3 Configure Wi-Fi in Vibe Mode
+
+Enter Vibe Mode's shared-information settings and save your `wifi_ssid` and
+`wifi_password` (an empty password means an open network). The application reads
+these at boot through `app_config_load_wifi()`; an empty saved password is valid,
+a missing key means Wi-Fi is unconfigured. Credentials live in shared
+`sysmeta/shared`, not in this repository.
+
+If you skip this step and install the application anyway, tap the gear on the
+home page — with no Wi-Fi configured it opens the hotspot picker directly.
+
+### 2.4 Install / update the application
+
+For a new application, or whenever the partition layout or external resources
+change, use `system-update` (it writes the application, partition table and
+resource images while preserving the fixed Vibe Mode prefix and bootloader):
+
+```sh
 python mosaico.py iris system-update --project projects/assistant
 ```
 
-Run `recover` before the first install on a blank or unverified device.
-Use `system-update` for new apps or changed resources/layouts. Use `app-update`
-only for code changes with an identical full partition table and resources.
-
-To add an Iris UART link, run from the generated project directory with ESP-IDF
-activated:
+If only application code changed and the full partition table and resources are
+identical to what is already on the device, the faster path is:
 
 ```sh
-idf.py -B build-uart -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.application.defaults;sdkconfig.uart.defaults" build
+python mosaico.py iris app-update --project projects/assistant
 ```
 
-For USB Serial/JTAG, replace `uart` with `usj` in the build directory and overlay
-filename. These optional overlays retain the default transports. UART uses the
-UART0 console pins at 115200 baud. Separate build directories keep each generated
-`sdkconfig` independent; changing defaults does not override an existing config.
+`app-update` refuses a partition-layout mismatch and tells you to use
+`system-update` instead; never reshape the partition table to bypass that check.
+To build a host-side Iris UART link instead of the default transport, see the
+[project guide](AGENTS.md) and `sdkconfig.*.defaults` overlays.
 
-Application components:
+Acceptance is more than a successful upload: with the same Device ID, the device
+must complete normal → Vibe Mode → normal with new Boot IDs, report healthy and
+show the home page described above. If an update lands the bytes but the device
+stays in Vibe Mode, retry the installed app:
 
-- `components/app_config`: device-side shared configuration reads from Vibe Mode.
-- `components/app_hello`: portable UI behavior and private controller state.
-- `components/app_display`: BSP-to-GSP display and optional touch policy.
-- `main`: device startup and dependency composition only.
-- `components/app_hello/host`: desktop adapter and its separate CMake build,
-  reusing the same controller and public header; excluded from the ESP32 build.
-- `components/app_hello/ui/main.json`: authored scene; generated bindings and bundles stay in the build.
+```sh
+python mosaico.py iris run-app --project projects/assistant
+```
 
-`project sim` discovers a unique scene under `components/*/ui/main.json` (or the
-older root `ui/main.json`). With multiple scenes, select one using `--scene PATH`,
-relative to the project. This previews only that scene; omit `--scene` to run the
-PC backend and its compiled application behavior.
+If a Gateway crash left an orphaned ownership record, clear it with
+`iris reconcile --device-id <Device-ID> --project projects/assistant`.
 
-Dependency direction is `main -> app_hello -> ESP-GSP`,
-`main -> app_display -> BSP/ESP-GSP`, and
-`main -> app_config -> esp_mosaico_app_recovery`. No application component depends on
-`main` or on its sibling. Public headers live in `include/`; private state stays
-in implementation files. Each component README includes its contract and usage.
+### 2.5 Bind the device to xiaozhi.me
 
-Device startup reads the saved `wifi_ssid` and `wifi_password` through
-`app_config_load_wifi()` and the public `mosaico_shared_get()` API. Configure Wi-Fi
-in Vibe Mode; shared values live in `sysmeta/shared` and remain available when
-switching to an application. Startup logs availability only and clears the
-temporary credentials. Missing or invalid configuration leaves the UI running.
-Hello World does not start a Wi-Fi connection; use the loaded snapshot when
-adding a device networking component. An empty saved password means an open
-network; a missing password key means configuration is incomplete.
+1. With Wi-Fi connected, the device queries the xiaozhi OTA endpoint
+   (`https://api.tenclass.net/xiaozhi/ota/`) and shows a **six-digit activation
+   code** on the settings page (DEVICE CODE).
+2. On a phone or PC, go to **xiaozhi.me**, sign in, and add a new device using
+   that six-digit code. The device polls for up to ten minutes while the code is
+   on screen; the code is stable per device until redeemed, so a reboot does not
+   invalidate it.
+3. Once bound, the OTA response no longer carries an activation code and the
+   device enters normal online operation. Settings then shows Wi-Fi status and
+   the bound state instead of a code.
 
-For API keys, tokens and other shared strings, configure a custom key in
-Vibe Mode > Settings > Shared information and follow the example in
-[`app_config`](components/app_config/README.md). Default to this public read path
-for user-provisioned shared configuration. Keep secrets out of source and logs,
-and preserve NVS on errors. The PC backend does not access device configuration.
-[`AGENTS.md`](AGENTS.md) carries these conventions into generated projects.
+### 2.6 Everyday use
 
-When adding behavior, keep `main` as a composition root. Add cohesive `app_*`
-components only for independent responsibilities, declare public/private CMake
-dependencies explicitly, and keep the graph acyclic. Avoid cross-module globals;
-pass handles, context and value snapshots. Keep each public API comment within
-three lines, describing its purpose and key preconditions/results. Put detailed
-ownership, lifecycle, threading and timeout contracts in the component README;
-document units and ranges beside fields.
-Third-party dependencies retain upstream names. Pins and workspace overrides live
-in `main/idf_component.yml` and the root CMake configuration. Apply local patches
-in a dedicated dependency checkout and select it with `override_path`; never edit
-`managed_components/` in place.
+- Tap the **microphone** on the home page to start talking; tap again to stop.
+- Tap **chat** to watch the live transcript while you talk.
+- Tap the **gear** to review Wi-Fi status and the device code. With no Wi-Fi
+   configured, this opens the hotspot picker so you can join a network.
 
-Git, editor and hook entry files stay at the root; format rules, project policy
-and setup instructions live in `tools/quality/`. See its README to enable hooks.
-The `tools/quality/policy.json` prefix rule checks local application component names.
-Architecture and API semantics also require code review; formatter/static-analysis
-success alone does not establish those contracts.
+### Component map
+
+Responsibility lives in small `app_*` components; `main` is only the composition
+root:
+
+- `components/app_config` — shared Wi-Fi/configuration reads from Vibe Mode.
+- `components/app_wifi_prov` — hotspot picker.
+- `components/app_xiaozhi_client` — OTA/activation, MQTT control, encrypted UDP
+  audio (`PROTOCOL.md`).
+- `components/app_audio_bridge` — ES8311 capture/playback and Opus codec.
+- `components/app_assistant_state` — single source of truth for the current phase.
+- `components/app_chat_log` — transcript buffer.
+- `components/app_status_ui` — GSP home, settings and chat scenes.
+- `components/app_display` — BSP-to-GSP display and touch policy.
+
+Dependency direction is `main -> app_* -> ESP-GSP/BSP`; no application component
+depends on `main` or on a sibling. Each component README documents its contract.

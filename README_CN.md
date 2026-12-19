@@ -1,0 +1,122 @@
+# ESP-Mosaico 智能助理 - 小智
+
+一款运行于 ESP-Mosaico 开发板上的语音数字人助理。点击话筒说话，板上的数字人头像即可通过真实的云端大模型与你对话，同时在屏幕上实时显示文字回复。同一套 GSP 场景既能在 PC 上运行，也能在 ESP-Mosaico 硬件上运行。
+
+[English README](README.md)
+
+## 1. 功能体验
+
+### 首页
+
+![首页](docs/images/home.png)
+
+首页刻意保持简洁，只保留对话所需的核心元素：
+
+- **数字人头像** —— 屏幕中央的数字人形象。
+- **配置（左下齿轮）** —— 进入 WiFi 状态与 device code（设备码）页面。如果尚未配置 WiFi，点击齿轮会直接进入热点选择页面。
+- **话筒（中下）** —— 点击启动对话。正在聆听/回复时图标变为橙色；对话中再次点击可随时打断当前对话（丢弃待播放的回复并中止本轮会话）。
+- **对话（右下）** —— 打开实时对话文字页面。
+
+首页不显示状态文字、设备码或诊断信息。
+
+### 实时对话页面
+
+![实时对话](docs/images/chat.png)
+
+点击对话图标进入实时文字页面：
+
+- 你说的话经识别后显示在 **我** 下方。
+- 小智的回复以流式方式出现在 **小智** 下方，中文或英文均可，与正在播放的语音内容一致。
+- 页面打开期间文字会自动刷新，句子逐句实时呈现，无需手动操作。
+- 底部话筒按钮用于开启/结束本轮对话；服务端 TTS 播放结束（stop）时会自动关闭话筒。
+- **返回** 回到首页，并打断正在进行的对话。
+
+支持英文对话：识别出的英文以及中英文混排文字都能在对话页面中正确显示。
+
+### 工作原理（简述）
+
+- WiFi 账号密码通过公开的 `mosaico_shared_get()` API 从 Vibe Mode 的共享配置中读取；密钥不会写入源码、构建产物或日志。未配置 WiFi 时，可通过热点选择页面联网。
+- 首次启动时，设备查询小智 OTA 接口（`https://api.tenclass.net/xiaozhi/ota/`），显示 6 位激活码，并等待你在 xiaozhi.me 上完成绑定。绑定后，云端会话在空闲期间保持存活。
+- 控制消息（MCP JSON-RPC、listen/abort、TTS 状态）通过 MQTT/TLS 传输；音频走独立的加密 UDP 通道（AES-128-CTR），Opus 帧按服务端选择的采样率编码。已验证的协议细节见 [`PROTOCOL.md`](components/app_xiaozhi_client/PROTOCOL.md)。
+- 应用状态（聆听 / 思考 / 说话 / 空闲）统一由 `app_assistant_state` 管理，头像动画与音频流程不会出现状态不一致。
+
+## 2. 固件烧录与设备配置
+
+所有操作都在 ESP-Mosaico 工作区根目录下、通过 `python mosaico.py` 完成，设备由 Mosaico Gateway 托管。请勿直接使用 `idf.py flash`、`esptool` 写入命令或 ESP-Iris 的设备写入命令。
+
+### 2.1 准备工作
+
+- 一块 ESP-Mosaico 开发板（ESP32-S31），带屏幕、麦克风与扬声器。
+- Python 3.10+、Git 2.28+，以及固定在指定提交 `7b9cc1ac79f865983f59bb8ff3ff43eb74ff1dbe` 的 ESP-IDF。
+- 已检出本项目工作区并连接好设备；设备应交给 Gateway 托管，Gateway 占用期间不要直接打开 USB/串口。
+
+### 2.2 空白或未验证设备的首次安装
+
+先烧录基础固件 Vibe Mode（保留的维护固件）：
+
+```sh
+python mosaico.py recover
+```
+
+`recover` 会写入经过审核的基础固件并确认 Vibe Mode 就绪，但**不会**安装本应用。
+
+### 2.3 在 Vibe Mode 中配置 WiFi
+
+进入 Vibe Mode 的共享信息设置，填写并保存 `wifi_ssid` 与 `wifi_password`（密码留空表示开放网络）。应用启动时通过 `app_config_load_wifi()` 读取这些值；密码为空是合法的，缺少该键才表示未配置 WiFi。凭据保存在共享的 `sysmeta/shared` 中，不在本仓库内。
+
+如果跳过这一步直接安装应用，点击首页的齿轮——未配置 WiFi 时会直接进入热点选择页。
+
+### 2.4 安装 / 更新应用
+
+首次安装，或分区表、外部资源发生变化时，使用 `system-update`（它会写入应用、分区表与资源镜像，同时保留固定的 Vibe Mode 前缀与 bootloader）：
+
+```sh
+python mosaico.py iris system-update --project projects/assistant
+```
+
+如果仅应用代码变化，且分区表与资源同设备上完全一致，可使用更快的方式：
+
+```sh
+python mosaico.py iris app-update --project projects/assistant
+```
+
+若分区表不匹配，`app-update` 会拒绝并提示改用 `system-update`；请勿通过修改分区表来绕过该检查。如需构建 Iris UART 链路而非默认传输方式，参见 [项目指南](AGENTS.md) 与 `sdkconfig.*.defaults` overlay。
+
+验收标准不只是上传成功：同一个 Device ID 需要完成 normal → Vibe Mode → normal（Boot ID 更新）、状态健康，并显示上述首页。如果更新后字节已写入但设备仍停留在 Vibe Mode，可重试已安装的应用：
+
+```sh
+python mosaico.py iris run-app --project projects/assistant
+```
+
+如果 Gateway 崩溃遗留了占用记录，可用以下命令清理：
+
+```sh
+python mosaico.py iris reconcile --device-id <Device-ID> --project projects/assistant
+```
+
+### 2.5 绑定设备到 xiaozhi.me
+
+1. WiFi 连上后，设备查询小智 OTA 接口（`https://api.tenclass.net/xiaozhi/ota/`），并在设置页显示 **6 位激活码**（DEVICE CODE）。
+2. 在手机或电脑上打开 **xiaozhi.me**，登录并添加新设备，输入该 6 位激活码。设备会在激活码显示期间轮询最多十分钟；该码在设备被绑定前是稳定的，重启也不会失效。
+3. 绑定成功后，OTA 响应不再携带激活码，设备进入正常联网运行状态。设置页此时显示 WiFi 状态与已绑定状态，而不再是激活码。
+
+### 2.6 日常使用
+
+- 点击首页 **话筒** 开始说话；再次点击结束。
+- 点击 **对话** 可在交谈过程中查看实时文字。
+- 点击 **齿轮** 查看 WiFi 状态与设备码；未配置 WiFi 时会打开热点选择页。
+
+### 组件说明
+
+各职责由独立的 `app_*` 组件承担，`main` 只作为组合根：
+
+- `components/app_config` —— 从 Vibe Mode 读取共享 WiFi/配置。
+- `components/app_wifi_prov` —— 热点选择页。
+- `components/app_xiaozhi_client` —— OTA/激活、MQTT 控制、加密 UDP 音频（`PROTOCOL.md`）。
+- `components/app_audio_bridge` —— ES8311 采集/播放与 Opus 编解码。
+- `components/app_assistant_state` —— 当前状态的唯一数据源。
+- `components/app_chat_log` —— 对话文字缓冲。
+- `components/app_status_ui` —— GSP 首页、设置页与对话页。
+- `components/app_display` —— BSP 到 GSP 的显示与触摸策略。
+
+依赖方向为 `main -> app_* -> ESP-GSP/BSP`；任何应用组件都不依赖 `main` 或兄弟组件。每个组件的 README 都记录了其接口约定。
