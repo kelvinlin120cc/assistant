@@ -241,6 +241,7 @@ static void handle_message(const char *json, size_t len) {
         if (strcmp(value, "sentence_start") == 0) {
             cJSON *text = cJSON_GetObjectItem(root, "text");
             if (cJSON_IsString(text) && text->valuestring[0] != '\0') {
+                ESP_LOGI(TAG, "server tts text: %s", text->valuestring);
                 (void)app_chat_log_append(APP_CHAT_AGENT, text->valuestring,
                                           strlen(text->valuestring));
             }

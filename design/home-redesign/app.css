@@ -1,0 +1,28 @@
+/* 数字人助手首页 · 共用基础样式 */
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  color: var(--color-text);
+  background: var(--color-bg);
+  -webkit-font-smoothing: antialiased;
+}
+.screen {
+  position: relative;
+  width: 480px;
+  height: 480px;
+  margin: 0 auto;
+  overflow: hidden;
+  background: var(--color-bg);
+}
+/* 圆角屏四角柔化（设计稿示意；实际圆角由硬件决定） */
+.screen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 60px;
+  pointer-events: none;
+}

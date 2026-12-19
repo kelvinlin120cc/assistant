@@ -16,7 +16,7 @@ typedef enum {
     APP_CHAT_AGENT,     /**< One sentence spoken by the agent (tts sentence_start). */
 } app_chat_speaker_t;
 
-#define APP_CHAT_TEXT_MAX 96   /**< bytes including NUL; enough for one sentence on 480px. */
+#define APP_CHAT_TEXT_MAX 384  /**< bytes including NUL; long TTS sentences need more than 95 bytes. */
 #define APP_CHAT_MAX_ENTRIES 12 /**< oldest entries are dropped when full. */
 
 typedef struct {

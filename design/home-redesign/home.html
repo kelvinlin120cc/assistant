@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-state="idle">
+<head>
+<meta charset="UTF-8">
+<meta name="dsh-design" content="embedded 480x480">
+<meta name="dsh-states" content="idle:待机, listening:聆听中, speaking:回复中">
+<title>首页 · 数字人助手</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  /* 三态只用 mosaico 现有图标：话筒 idle/active 切换，回复态对话图标点亮橙 */
+  [data-state="listening"] .dock-btn.mic .mic-idle,
+  [data-state="speaking"] .dock-btn.mic .mic-idle { display: none; }
+  [data-state="listening"] .dock-btn.mic .mic-active,
+  [data-state="speaking"] .dock-btn.mic .mic-active { display: block; }
+  [data-state="speaking"] .dock-btn.chat .glyph { opacity: .85; }
+</style>
+</head>
+<body>
+<div class="screen">
+  <img class="avatar" src="avatar.png" alt="数字人">
+
+  <div class="dock">
+    <!-- 配置：使用 mosaico 现有 ic_settings.png -->
+    <button class="dock-btn settings" aria-label="配置">
+      <img class="glyph" src="ic_settings.png" alt="">
+    </button>
+
+    <!-- 话筒：开始 / 中断对话，使用现有 ic_mic_idle / ic_mic_active -->
+    <button class="dock-btn mic" aria-label="开始对话">
+      <img class="mic-icon mic-idle" src="ic_mic_idle.png" alt="">
+      <img class="mic-icon mic-active" src="ic_mic_active.png" alt="">
+    </button>
+
+    <!-- 对话：使用 mosaico 现有 ic_chat.png -->
+    <button class="dock-btn chat" aria-label="对话">
+      <img class="glyph" src="ic_chat.png" alt="">
+    </button>
+  </div>
+</div>
+</body>
+</html>

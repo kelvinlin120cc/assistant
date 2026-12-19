@@ -103,6 +103,10 @@ static struct {
 #define APP_AUDIO_PROBE 0
 #define APP_AUDIO_ENABLE 1
 #define APP_AUDIO_UPLINK_AUTOSTART 0
+/** Diagnostic: start one microphone turn automatically after boot. Keep this
+ *  disabled in release firmware; it exists only to capture one server reply
+ *  without requiring a physical touch during debugging. */
+#define APP_DIAG_AUTOTURN 0
 /** Picker housekeeping period. Short so a CHANGE WIFI tap is serviced quickly;
  *  the AP snapshot itself is refreshed every APP_AP_REFRESH_TICKS of these. */
 #define APP_PICKER_TICK_MS 500
@@ -153,6 +157,12 @@ static volatile bool s_mic_pending;
 /** A microphone tap arrived before the channel was open: start the turn from
  *  the channel-open event instead of dropping the request. */
 static volatile bool s_start_on_channel_open;
+
+#if APP_DIAG_AUTOTURN
+/** The start turn has to be deferred until the transport and picker tasks are
+ *  running; one-shot flag consumed by wifi_picker_task(). */
+static volatile bool s_diag_autoturn_pending;
+#endif
 
 /** Set once the first frame has run and the opening page has been applied. */
 static bool s_ui_page_ready;
@@ -759,6 +769,22 @@ static void wifi_picker_task(void *arg) {
             s_mic_pending = false;
             toggle_conversation();
         }
+#if APP_DIAG_AUTOTURN
+        if (s_diag_autoturn_pending && app_xiaozhi_audio_is_open()) {
+            s_diag_autoturn_pending = false;
+            ESP_LOGI(TAG, "diagnostic autoturn: starting one conversation");
+            /* Start on the chat page so the reply text is on screen when the
+             * server sends it. This is diagnostic-only and is removed after the
+             * raw reply has been captured. */
+            if (application.status_ui != NULL) {
+                app_chat_log_clear();
+                s_chat_visible = true;
+                (void)app_status_ui_set_chat_messages(application.status_ui);
+                (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_CHAT);
+            }
+            toggle_conversation();
+        }
+#endif
         if (s_chat_mic_pending) {
             s_chat_mic_pending = false;
             toggle_conversation();
@@ -1483,4 +1509,7 @@ void app_main(void) {
 
     xTaskCreate(wifi_picker_task, "wifi_picker", 4096, NULL, 3, NULL);
     xTaskCreate(assistant_task, "assistant", 8192, NULL, 5, NULL);
+#if APP_DIAG_AUTOTURN
+    s_diag_autoturn_pending = true;
+#endif
 }

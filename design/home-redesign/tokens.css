@@ -1,0 +1,74 @@
+/* 数字人助手首页 · 设计变量与定稿布局（方向 B：底部控制坞）
+   图标一律使用 mosaico 工程的现有素材，不重画。 */
+:root {
+  /* 颜色：沿用设备暖白底与品牌橙 */
+  --color-bg: #F6F6F3;
+  --color-surface: #FFFFFF;
+  --color-line: #E4E2DB;
+  --color-text: #23231F;
+
+  --font-sans: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --radius-full: 999px;
+  --dur: 200ms;
+  --ease: cubic-bezier(.22, 1, .36, 1);
+
+  /* 方向 B 布局量 */
+  --avatar-size: 320px;
+  --avatar-top: 30px;
+  --dock-height: 130px;
+  --tap-size: 96px;
+  --glyph-size: 44px;   /* 配置 / 对话图标原尺寸 */
+  --mic-size: 96px;     /* 话筒图标原尺寸（自带圆形底） */
+}
+
+/* ---- 首页结构样式（定稿迁入，home.html 只留结构） ---- */
+.avatar {
+  position: absolute;
+  width: var(--avatar-size);
+  height: var(--avatar-size);
+  left: 50%;
+  top: var(--avatar-top);
+  transform: translateX(-50%);
+  object-fit: contain;
+  user-select: none;
+}
+
+/* 底部控制坞：三个图标在同一水平线上，垂直方向中心对齐
+   背景透明，与整屏融为一体（不加底色块、不加分隔线） */
+.dock {
+  position: absolute; left: 0; bottom: 0; width: 480px; height: var(--dock-height);
+  background: transparent;
+  display: flex;
+  align-items: center;          /* 三个图标垂直中心对齐 */
+  justify-content: space-evenly;
+}
+
+/* 三个按钮：统一点击区，图标居中 */
+.dock-btn {
+  position: relative;
+  width: var(--tap-size);
+  height: var(--tap-size);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform var(--dur) var(--ease);
+}
+.dock-btn:active { transform: scale(0.94); }
+.dock-btn img { display: block; }
+.dock-btn .glyph { width: var(--glyph-size); height: var(--glyph-size); }
+.dock-btn .mic-icon { width: var(--mic-size); height: var(--mic-size); }
+
+/* 话筒两态：待机用 mosaico 的 ic_mic_idle，聆听/回复用 ic_mic_active */
+.dock-btn .mic-active { display: none; }
+[data-state="listening"] .mic-idle,
+[data-state="speaking"] .mic-idle { display: none; }
+[data-state="listening"] .mic-active,
+[data-state="speaking"] .mic-active { display: block; }
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --dur: 0ms; }
+}

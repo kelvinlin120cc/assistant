@@ -38,12 +38,13 @@ esp_err_t app_chat_log_append(app_chat_speaker_t speaker, const char *text, size
         return ESP_ERR_INVALID_ARG;
     }
 
-    /* Keep the copy at a UTF-8 character boundary: walk back from the cap while
-     * the byte is a continuation byte (10xxxxxx). */
+    /* Keep the copy at a UTF-8 character boundary. The last copied byte is at
+     * keep-1, so a lead byte at keep would already be outside the buffer and
+     * must not be copied. */
     size_t keep = len;
     if (keep > APP_CHAT_TEXT_MAX - 1) {
         keep = APP_CHAT_TEXT_MAX - 1;
-        while (keep > 0 && ((unsigned char)text[keep] & 0xC0) == 0x80) {
+        while (keep > 0 && ((unsigned char)text[keep - 1] & 0xC0) == 0x80) {
             --keep;
         }
     }
