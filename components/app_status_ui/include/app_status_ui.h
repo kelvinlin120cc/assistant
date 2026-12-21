@@ -79,6 +79,15 @@ esp_err_t app_status_ui_set_chat_mic_active(app_status_ui_handle_t h, bool activ
  *  the accent colour, so a tap that started listening is visible immediately. */
 esp_err_t app_status_ui_set_mic_active(app_status_ui_handle_t h, bool active);
 
+/** Refresh the volume card: slider position, mute icon and readout.
+ *
+ *  @param volume  Speaker volume 0-100; the slider position is remembered while
+ *                 muted, so dragging it also un-mutes (the caller decides that
+ *                 policy, this only draws what it is told).
+ *  @param muted   true draws the muted icon and "已静音" instead of the
+ *                 percentage. */
+esp_err_t app_status_ui_set_volume(app_status_ui_handle_t h, int volume, bool muted);
+
 /** Event predicates for the composition root's single GSP callback.
  *
  *  A GSP instance exposes one application event callback, so `main` registers it
@@ -92,6 +101,10 @@ bool app_status_ui_is_chat_back_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_chat_mic_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_wifi_card_event(const esp_gsp_event_t *event);
 bool app_status_ui_is_retry_event(const esp_gsp_event_t *event);
+/** The volume slider committed a new value: event->arg is the value (0-100). */
+bool app_status_ui_is_volume_event(const esp_gsp_event_t *event);
+/** The speaker icon on the volume card was tapped: toggle mute. */
+bool app_status_ui_is_volume_mute_event(const esp_gsp_event_t *event);
 
 void app_status_ui_destroy(app_status_ui_handle_t *h);
 

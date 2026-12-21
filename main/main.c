@@ -171,6 +171,26 @@ static bool s_ui_page_ready;
 static volatile bool s_wifi_card_pending;
 static volatile bool s_retry_pending;
 
+/** Speaker volume/mute, owned by main and mirrored in the settings volume
+ *  card. Persisted in application-owned NVS ("assist_cfg"); the read is
+ *  retried from wifi_picker_task because nvs_flash_init() runs later, from the
+ *  xiaozhi client task. */
+#define APP_VOLUME_DEFAULT 50
+#define APP_VOLUME_MIN 0
+#define APP_VOLUME_MAX 100
+#define APP_VOLUME_NVS_NAMESPACE "assist_cfg"
+#define APP_VOLUME_NVS_KEY "vol"
+#define APP_VOLUME_NVS_KEY_MUTED "muted"
+
+static int s_volume = APP_VOLUME_DEFAULT;
+static bool s_volume_muted;
+static bool s_volume_loaded;
+static bool s_audio_bridge_ready;
+/** UI requests from the volume card, recorded on the render task. */
+static volatile bool s_volume_pending;
+static volatile int s_volume_pending_value;
+static volatile bool s_volume_mute_pending;
+
 /** Activation section state and the digits behind it. Owned by main: the code
  *  is a platform answer, not a UI detail, and it must survive page switches. */
 static app_status_activation_t s_activation = APP_STATUS_ACT_OFFLINE;
@@ -345,6 +365,94 @@ static void apply_activation(app_status_activation_t state, const char *code) {
     }
 }
 
+static void volume_apply_ui(void) {
+    if (application.status_ui != NULL) {
+        (void)app_status_ui_set_volume(application.status_ui, s_volume, s_volume_muted);
+    }
+}
+
+static void volume_apply(void) {
+    volume_apply_ui();
+#if APP_AUDIO_ENABLE
+    if (s_audio_bridge_ready) {
+        (void)app_audio_bridge_set_volume(s_volume);
+        (void)app_audio_bridge_set_mute(s_volume_muted);
+    }
+#endif
+}
+
+static void volume_save(void) {
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(APP_VOLUME_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "volume save unavailable: %s", esp_err_to_name(err));
+        return;
+    }
+    err = nvs_set_u8(handle, APP_VOLUME_NVS_KEY, (uint8_t)s_volume);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(handle, APP_VOLUME_NVS_KEY_MUTED, s_volume_muted ? 1u : 0u);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "volume save failed: %s", esp_err_to_name(err));
+    }
+    nvs_close(handle);
+}
+
+static void volume_load(void) {
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(APP_VOLUME_NVS_NAMESPACE, NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        s_volume_loaded = true;
+        volume_apply();
+        return;
+    }
+    if (err != ESP_OK) {
+        /* nvs_flash_init() runs from the xiaozhi task; retry on the next tick. */
+        return;
+    }
+    uint8_t vol = APP_VOLUME_DEFAULT;
+    uint8_t muted = 0;
+    if (nvs_get_u8(handle, APP_VOLUME_NVS_KEY, &vol) != ESP_OK || vol > APP_VOLUME_MAX) {
+        vol = APP_VOLUME_DEFAULT;
+    }
+    if (nvs_get_u8(handle, APP_VOLUME_NVS_KEY_MUTED, &muted) != ESP_OK) {
+        muted = 0;
+    }
+    nvs_close(handle);
+    s_volume = vol;
+    s_volume_muted = muted != 0;
+    s_volume_loaded = true;
+    volume_apply();
+}
+
+static void volume_changed(int value) {
+    if (value < APP_VOLUME_MIN) {
+        value = APP_VOLUME_MIN;
+    } else if (value > APP_VOLUME_MAX) {
+        value = APP_VOLUME_MAX;
+    }
+    if (value == s_volume && !s_volume_muted) {
+        return;
+    }
+    s_volume = value;
+    /* Dragging the slider is an explicit request to hear something: it also
+     * releases mute, which is why the mute button keeps the slider position. */
+    s_volume_muted = false;
+    s_volume_loaded = true;
+    volume_apply();
+    volume_save();
+}
+
+static void volume_mute_toggled(void) {
+    s_volume_muted = !s_volume_muted;
+    s_volume_loaded = true;
+    volume_apply();
+    volume_save();
+}
+
 static void on_wifi_ui_event(const app_wifi_ui_event_data_t *event, void *ctx);
 static void show_wifi_scene(void);
 static void cancel_network_change(void);
@@ -509,6 +617,15 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
     }
     if (app_status_ui_is_retry_event(event)) {
         s_retry_pending = true;
+        return;
+    }
+    if (app_status_ui_is_volume_event(event)) {
+        s_volume_pending_value = (int)event->arg;
+        s_volume_pending = true;
+        return;
+    }
+    if (app_status_ui_is_volume_mute_event(event)) {
+        s_volume_mute_pending = true;
         return;
     }
     app_wifi_ui_handle_gsp_event(application.wifi_ui, event);
@@ -705,8 +822,17 @@ static void wifi_picker_task(void *arg) {
             (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
         }
 
-
-
+        if (!s_volume_loaded) {
+            volume_load();
+        }
+        if (s_volume_pending) {
+            s_volume_pending = false;
+            volume_changed(s_volume_pending_value);
+        }
+        if (s_volume_mute_pending) {
+            s_volume_mute_pending = false;
+            volume_mute_toggled();
+        }
 
         if (s_chat_pending) {
             s_chat_pending = false;
@@ -1047,6 +1173,9 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                 set_state(APP_AS_ERROR, "Audio init failed");
                 break;
             }
+            s_audio_bridge_ready = true;
+            (void)app_audio_bridge_set_volume(s_volume);
+            (void)app_audio_bridge_set_mute(s_volume_muted);
 #else
             (void)rate;
 #endif

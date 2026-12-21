@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-state="default">
+<head>
+<meta charset="UTF-8">
+<meta name="dsh-design" content="embedded 480x480">
+<meta name="dsh-states" content="default:已连接 · 音量 70%, muted:静音 · 记忆音量 70%">
+<title>设置 · 音量控制 · 数字人助手</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  /* 本屏严格按 GSP 坐标 1:1 还原（480×480，px 写死，不滚动）。
+     字号只保留 4 档：15 / 20 / 24 / 44。 */
+  .screen { background: var(--color-bg); }
+
+  /* ---- 头部 ---- */
+  .back {
+    position: absolute; left: 24px; top: 20px; width: 96px; height: 44px;
+    border-radius: 10px; border: 1px solid var(--color-chip-border); background: var(--color-chip);
+    color: var(--color-text-soft); font-size: 20px; line-height: 1;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .title {
+    position: absolute; left: 140px; top: 26px; width: 316px; height: 34px;
+    margin: 0; font-size: 24px; font-weight: 400; color: var(--color-title);
+    line-height: 34px; text-align: right;
+  }
+
+  /* ---- 卡片通用 ---- */
+  .card {
+    position: absolute; left: 28px; width: 424px;
+    background: var(--color-surface); border: 1px solid var(--color-line); border-radius: 18px;
+  }
+  .card > * { position: absolute; }
+
+  /* ---- 网络卡（现有，位置不变；字号 23/26 并入 24 档，箭头加深到辅助灰） ---- */
+  .net { top: 76px; height: 96px; }
+  .net .wifi { left: 16px; top: 31px; width: 34px; height: 34px; }
+  .net .name {
+    left: 66px; top: 16px; width: 262px; height: 32px;
+    font-size: 24px; line-height: 32px; color: var(--color-text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .net .sub { left: 66px; top: 54px; width: 262px; height: 22px; font-size: 15px; line-height: 22px; color: var(--color-muted); }
+  .net .bar { bottom: 34px; width: 4px; border-radius: 1px; background: var(--color-accent); }
+  .net .bar1 { left: 348px; height: 8px; }
+  .net .bar2 { left: 355px; height: 12px; }
+  .net .bar3 { left: 362px; height: 16px; }
+  .net .bar4 { left: 369px; height: 20px; }
+  .net .chev { left: 392px; top: 30px; width: 24px; height: 36px; font-size: 24px; line-height: 36px; color: var(--color-muted); }
+
+  /* ---- 音量卡（新增） ---- */
+  .vol { top: 184px; height: 104px; }
+  .vol .mute-btn {
+    left: 8px; top: 2px; width: 64px; height: 48px;
+    border: 0; border-radius: 14px; background: transparent; padding: 0;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .vol .mute-btn img { display: block; width: 32px; height: 32px; }
+  .vol .mute-btn .mute-icon { display: none; }
+  .vol .label { left: 60px; top: 11px; width: 140px; height: 30px; font-size: 20px; line-height: 30px; color: var(--color-text); }
+  .vol .value { left: 280px; top: 11px; width: 124px; height: 30px; font-size: 20px; line-height: 30px; color: var(--color-text); text-align: right; }
+  .vol .slider { left: 12px; top: 54px; width: 400px; height: 36px; }
+  /* 滑块：轨道 8px、圆形手柄 36px（GSP slider h=36, track_size=8, knob=true） */
+  .slider .track {
+    position: absolute; left: 18px; right: 18px; top: 50%; height: 8px;
+    transform: translateY(-50%); border-radius: 4px; background: var(--color-track);
+  }
+  .slider .fill {
+    position: absolute; left: 18px; top: 50%; height: 8px;
+    transform: translateY(-50%); border-radius: 4px; background: var(--color-accent);
+  }
+  .slider .knob {
+    position: absolute; top: 50%; width: 36px; height: 36px;
+    transform: translate(-50%, -50%); border-radius: 50%; background: var(--color-accent);
+  }
+
+  /* 静音态：图标换成静音、文本 "已静音"，滑块保持记忆位置 */
+  [data-state="muted"] .vol .mute-btn .sound-icon { display: none; }
+  [data-state="muted"] .vol .mute-btn .mute-icon { display: block; }
+  .vol .value .muted-text { display: none; }
+  [data-state="muted"] .vol .value .pct { display: none; }
+  [data-state="muted"] .vol .value .muted-text { display: inline; }
+
+  /* ---- 验证码卡（压缩，内容不变） ---- */
+  .code { top: 300px; height: 152px; }
+  .code .ctitle { left: 20px; top: 12px; width: 300px; height: 24px; font-size: 15px; line-height: 24px; color: var(--color-muted); }
+  .code .section { left: 20px; top: 38px; width: 384px; height: 112px; }
+  .code .section > * { position: absolute; }
+  .code .digits { left: 0; top: 0; width: 384px; height: 56px; font-size: 44px; line-height: 56px; color: var(--color-accent); text-align: center; letter-spacing: 2px; }
+  .code .state { left: 0; top: 58px; width: 384px; height: 22px; font-size: 15px; line-height: 22px; color: var(--color-muted); text-align: center; }
+  .code .hint { left: 0; top: 80px; width: 384px; height: 22px; font-size: 15px; line-height: 22px; color: var(--color-muted); text-align: center; }
+</style>
+</head>
+<body>
+<div class="screen">
+  <div class="back">返回</div>
+  <h1 class="title">设置</h1>
+
+  <!-- 网络卡：现有内容，位置不变 -->
+  <section class="card net" aria-label="Wi-Fi 状态">
+    <img class="wifi" src="assets/ic_wifi_on.png" alt="">
+    <div class="name" data-var="net_name">Home-5G</div>
+    <div class="sub" data-var="net_sub">已连接</div>
+    <div class="bar bar1"></div>
+    <div class="bar bar2"></div>
+    <div class="bar bar3"></div>
+    <div class="bar bar4"></div>
+    <div class="chev">›</div>
+  </section>
+
+  <!-- 音量卡：新增 -->
+  <section class="card vol" aria-label="音量">
+    <button class="mute-btn" aria-label="静音 / 取消静音">
+      <img class="sound-icon" src="assets/ic_vol_on.png" alt="">
+      <img class="mute-icon" src="assets/ic_vol_mute.png" alt="">
+    </button>
+    <div class="label">音量</div>
+    <div class="value" data-var="volume_value"><span class="pct">70%</span><span class="muted-text">已静音</span></div>
+    <div class="slider" role="slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="70" aria-label="音量">
+      <div class="track"></div>
+      <div class="fill" style="width: calc((100% - 36px) * 0.70)"></div>
+      <div class="knob" style="left: calc(18px + (100% - 36px) * 0.70)"></div>
+    </div>
+  </section>
+
+  <!-- 验证码卡：内容不变，卡片压缩以容纳音量卡 -->
+  <section class="card code" aria-label="小智平台验证码">
+    <div class="ctitle">小智平台验证码</div>
+    <div class="section">
+      <div class="digits" data-var="activation_code">482913</div>
+      <div class="state">待激活</div>
+      <div class="hint">在 xiaozhi.me 输入此验证码完成绑定</div>
+    </div>
+  </section>
+</div>
+<script>
+  // 预览用：?state=muted 切换静音态（GSP 固件里由 app_status_ui_set_volume 驱动）
+  var previewState = new URLSearchParams(location.search).get("state");
+  if (previewState) document.documentElement.dataset.state = previewState;
+</script>
+</body>
+</html>

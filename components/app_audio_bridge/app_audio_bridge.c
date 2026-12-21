@@ -779,3 +779,15 @@ int app_audio_bridge_get_volume(void) {
     }
     return volume;
 }
+
+esp_err_t app_audio_bridge_set_mute(bool mute) {
+    if (!s_bridge.initialized || s_bridge.spk == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const int ret = esp_codec_dev_set_out_mute(s_bridge.spk, mute);
+    if (ret != ESP_CODEC_DEV_OK) {
+        ESP_LOGE(TAG, "set mute(%d) failed (codec err=%d)", (int)mute, ret);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}

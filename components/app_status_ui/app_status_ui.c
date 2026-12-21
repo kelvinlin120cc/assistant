@@ -79,6 +79,7 @@ esp_err_t app_status_ui_create(esp_gsp_handle_t ui, app_status_ui_handle_t *out)
     (void)app_status_ui_set_activation(h, APP_STATUS_ACT_OFFLINE, NULL);
     (void)app_status_ui_set_network(h, false, NULL, 0);
     (void)app_status_ui_show_page(h, APP_STATUS_PAGE_HOME);
+    (void)app_status_ui_set_volume(h, 50, false);
     return ESP_OK;
 }
 
@@ -349,6 +350,48 @@ esp_err_t app_status_ui_set_mic_active(app_status_ui_handle_t h, bool active) {
         return ESP_FAIL;
     }
     return ESP_OK;
+}
+
+esp_err_t app_status_ui_set_volume(app_status_ui_handle_t h, int volume, bool muted) {
+    if (!h) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (volume < 0) {
+        volume = 0;
+    } else if (volume > 100) {
+        volume = 100;
+    }
+    esp_gsp_err_t err = gsp_assistant_status_volume_slider_set_value(h->ui, volume);
+    if (err == ESP_GSP_OK) {
+        err = esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_VOL_ICON_ON_VISIBLE, !muted);
+    }
+    if (err == ESP_GSP_OK) {
+        err = esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_VOL_ICON_MUTE_VISIBLE, muted);
+    }
+    if (err == ESP_GSP_OK) {
+        char text[16];
+        if (muted) {
+            snprintf(text, sizeof(text), "已静音");
+        } else {
+            snprintf(text, sizeof(text), "%d%%", volume);
+        }
+        err = gsp_assistant_status_vol_value_set_text(h->ui, text);
+    }
+    if (err != ESP_GSP_OK) {
+        ESP_LOGE(TAG, "set_volume(%d,%d) failed: 0x%X", volume, (int)muted, (unsigned)err);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+bool app_status_ui_is_volume_event(const esp_gsp_event_t *event) {
+    return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
+           gsp_assistant_status_event_is_on_volume(event);
+}
+
+bool app_status_ui_is_volume_mute_event(const esp_gsp_event_t *event) {
+    return event != NULL && event->type == ESP_GSP_EVENT_CALL &&
+           gsp_assistant_status_event_is_on_volume_mute(event);
 }
 
 void app_status_ui_destroy(app_status_ui_handle_t *h) {

@@ -80,6 +80,10 @@ esp_err_t app_audio_bridge_set_volume(int volume);
 /** Current speaker output volume, 0..100. */
 int app_audio_bridge_get_volume(void);
 
+/** Mute or unmute the speaker output without changing the volume setting.
+ *  Requires an initialized codec; returns ESP_ERR_INVALID_STATE otherwise. */
+esp_err_t app_audio_bridge_set_mute(bool mute);
+
 /** Release all owned handles. Idempotent. */
 void app_audio_bridge_deinit(void);
 
