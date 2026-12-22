@@ -540,10 +540,10 @@ static void poll_connect_results(void);
 static void request_status_page(app_status_page_t page) {
     s_status_page_requested = page;
     s_status_page_pending = true;
-    if (s_status_scene_settled && !application.wifi_picker_active &&
-            application.status_ui != NULL) {
-        (void)app_status_ui_show_page(application.status_ui, page);
-        s_status_page_pending = false;
+    if (!application.wifi_picker_active && application.status_ui != NULL) {
+        if (app_status_ui_show_page(application.status_ui, page) == ESP_OK) {
+            s_status_page_pending = false;
+        }
     }
 }
 
@@ -554,9 +554,10 @@ static void request_status_page(app_status_page_t page) {
  *  makes that first tap work, and a duplicate CALL is harmless. */
 static void on_global_pointer(int32_t x, int32_t y, bool pressed, void *ctx) {
     (void)ctx;
-    if (!pressed && s_status_scene_settled && !application.wifi_picker_active &&
+    if (!pressed && !application.wifi_picker_active &&
             s_status_page_requested == APP_STATUS_PAGE_SETTINGS &&
             x >= 24 && x <= 120 && y >= 20 && y <= 64) {
+        ESP_LOGI(TAG, "settings BACK pointer fallback %d,%d", (int)x, (int)y);
         s_back_pending = true;
     }
 }
@@ -816,7 +817,7 @@ static void show_status_scene(void) {
     application.wifi_picker_active = false;
     s_status_scene_settled = false;   // replay pending page on SCENE_CHANGED
     esp_gsp_goto_scene(application.ui, SCENE_ASSISTANT_STATUS,
-                       ESP_GSP_FADE_THROUGH_BLACK);
+                       ESP_GSP_NO_TRANSITION);
 }
 
 /** Name the SoftAP the phone portal runs on. The compiled footer cannot know
@@ -885,7 +886,7 @@ static void show_wifi_scene(void) {
     }
     application.wifi_picker_active = true;
     esp_gsp_goto_scene(application.ui, SCENE_WIFI_SELECT,
-                       ESP_GSP_FADE_THROUGH_BLACK);
+                       ESP_GSP_NO_TRANSITION);
 }
 
 /** Re-read the scan snapshot into the picker. Cheap: reads the AP's cached
@@ -1129,16 +1130,20 @@ static void wifi_picker_task(void *arg) {
             }
         }
 
-        /* A page change requested during a scene fade is applied here, once the
-         * render task has reported that the status scene is really current. */
-        if (s_status_page_pending && s_status_scene_settled &&
-                !application.wifi_picker_active && application.status_ui != NULL) {
-            s_status_page_pending = false;
-            (void)app_status_ui_show_page(application.status_ui,
-                                          s_status_page_requested);
+        /* A page change requested during a scene fade is retried here until
+         * the status scene's binds resolve. SCENE_CHANGED is not guaranteed to
+         * arrive on every goto_scene() path, so the retry must not depend on
+         * s_status_scene_settled; the setter returns an error while the binds
+         * are unavailable and nothing is lost. */
+        if (s_status_page_pending && !application.wifi_picker_active &&
+                application.status_ui != NULL) {
+            if (app_status_ui_show_page(application.status_ui,
+                                        s_status_page_requested) == ESP_OK) {
+                s_status_page_pending = false;
+            }
         }
-        if (s_sync_card_pending && s_status_scene_settled &&
-                !application.wifi_picker_active && application.status_ui != NULL) {
+        if (s_sync_card_pending && !application.wifi_picker_active &&
+                application.status_ui != NULL) {
             s_sync_card_pending = false;
             sync_network_card();
         }
@@ -1932,6 +1937,11 @@ void app_main(void) {
         ESP_LOGE(TAG, "GSP UI bundle unavailable; Recovery RPC remains active");
         return;
     }
+    /* Horizontal swipe scene navigation is enabled by default and can retain
+     * input ownership across scene switches, swallowing the first tap on the
+     * settings page (notably BACK after a Wi-Fi change). The app navigates
+     * explicitly, so disable it. */
+    config.disable_swipe = true;
     esp_gsp_esp_lcd_config_t display;
     if (app_display_init(&display) != ESP_OK) {
         ESP_LOGE(TAG, "Display unavailable; Recovery RPC remains active");
