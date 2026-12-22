@@ -79,6 +79,12 @@ esp_err_t app_status_ui_set_chat_mic_active(app_status_ui_handle_t h, bool activ
  *  the accent colour, so a tap that started listening is visible immediately. */
 esp_err_t app_status_ui_set_mic_active(app_status_ui_handle_t h, bool active);
 
+/** Show a slash over the microphone without ending the conversation.
+ *
+ *  Used when the user double-taps while speaking: the upstream stream pauses but
+ *  the assistant keeps talking, so the active state stays visible underneath. */
+esp_err_t app_status_ui_set_mic_muted(app_status_ui_handle_t h, bool muted);
+
 /** Refresh the volume card: slider position, mute icon and readout.
  *
  *  @param volume  Speaker volume 0-100; the slider position is remembered while

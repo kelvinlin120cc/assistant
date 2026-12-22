@@ -460,6 +460,7 @@ esp_err_t app_wifi_ui_handle_gsp_event(app_wifi_ui_handle_t h,
             ESP_LOGW(TAG, "keyboard text read failed");
             return ESP_OK;
         }
+        ESP_LOGI(TAG, "password submitted (len=%u)", (unsigned)(len - 1));
 
         app_wifi_ui_event_data_t data = {
             .type = APP_WIFI_UI_EVENT_PASSWORD_SUBMIT,

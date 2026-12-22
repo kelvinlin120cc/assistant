@@ -149,14 +149,41 @@ static volatile bool s_chat_visible;
  *  The GSP callback runs on the render task, so it may only set flags. */
 static volatile bool s_chat_pending;
 static volatile bool s_chat_back_pending;
-static volatile bool s_chat_mic_pending;
 static volatile bool s_settings_pending;
 static volatile bool s_back_pending;
 static volatile bool s_mic_pending;
+/** 1 = single tap (toggle), 2 = double tap (mute while speaking). Set on the
+ *  render task together with s_mic_pending, applied by wifi_picker_task. */
+static volatile int s_mic_tap_count;
+#define APP_MIC_DOUBLE_TAP_MS 350
+static TickType_t s_mic_last_tap;
 
 /** A microphone tap arrived before the channel was open: start the turn from
  *  the channel-open event instead of dropping the request. */
 static volatile bool s_start_on_channel_open;
+
+/** The picker's error line is wiped by the next AP-list poll. Hold the message
+ *  until this tick so "wrong password" stays readable. */
+static TickType_t s_wifi_error_until;
+
+/** OK was tapped on the password page. The GSP callback runs on the render
+ *  task, where visibility setters must not be called, so the visible "connecting"
+ *  feedback is applied by wifi_picker_task instead. */
+static volatile bool s_wifi_show_connecting_pending;
+/** True while a connect worker owns the station: the AP poll must not replace
+ *  "Connecting..." with a scan hint. */
+static volatile bool s_wifi_connecting;
+/** The settings card binds resolve only after the status scene is current, so
+ *  refresh it again once the deferred page switch has landed. */
+static volatile bool s_sync_card_pending;
+
+/** goto_scene() is asynchronous: the page binds resolve only after the status
+ *  scene has actually become current. Requests made during the switch are kept
+ *  and replayed on ESP_GSP_EVENT_SCENE_CHANGED instead of being dropped -- that
+ *  dropped request was what left the settings page stuck after provisioning. */
+static volatile bool s_status_page_pending;
+static app_status_page_t s_status_page_requested = APP_STATUS_PAGE_HOME;
+static volatile bool s_status_scene_settled;
 
 #if APP_DIAG_AUTOTURN
 /** The start turn has to be deferred until the transport and picker tasks are
@@ -214,9 +241,15 @@ static char s_picker_ssid[33];
 /** True from the microphone tap until the turn ends or is interrupted.
  *  The uplink task watches it so a second tap can stop the stream promptly. */
 static volatile bool s_conversation_active;
-/** True once the user asked to change networks on a running device, so the
- *  connect result knows to reboot into a clean bring-up. */
+/** True when the picker was opened on an already-connected device, so a
+ *  successful join can return to the settings page instead of rebooting. */
 static bool s_reprovisioning;
+/** True while an upstream capture task owns the microphone. Muting pauses that
+ *  task's sends; it does not end the assistant's reply. */
+static volatile bool s_uplink_running;
+/** Captured microphone input is paused by a double tap while the assistant
+ *  keeps speaking. A single tap still ends the whole conversation. */
+static volatile bool s_mic_muted;
 /** Set by the picker's BACK control (render task), consumed by
  *  wifi_picker_task. */
 static volatile bool s_picker_back_pending;
@@ -456,6 +489,20 @@ static void volume_mute_toggled(void) {
 static void on_wifi_ui_event(const app_wifi_ui_event_data_t *event, void *ctx);
 static void show_wifi_scene(void);
 static void cancel_network_change(void);
+static void poll_connect_results(void);
+
+/** Queue a status-page change until the status scene is current. Direct calls
+ *  during a goto_scene() race were silently dropped by the GSP binder, which is
+ *  why BACK appeared to do nothing after provisioning. */
+static void request_status_page(app_status_page_t page) {
+    s_status_page_requested = page;
+    s_status_page_pending = true;
+    if (s_status_scene_settled && !application.wifi_picker_active &&
+            application.status_ui != NULL) {
+        (void)app_status_ui_show_page(application.status_ui, page);
+        s_status_page_pending = false;
+    }
+}
 
 /** Status-page action: reopen provisioning on a running device.
  *
@@ -465,7 +512,7 @@ static void cancel_network_change(void);
  *  why the scan is skipped while audio is playing. */
 static void request_change_network(void) {
     ESP_LOGI(TAG, "CHANGE WIFI requested from the status page");
-    s_reprovisioning = true;
+    s_reprovisioning = app_wifi_prov_is_connected();
     s_picker_ssid[0] = '\0';
     (void)app_wifi_prov_get_connected_ssid(s_picker_ssid, sizeof(s_picker_ssid));
     set_state(APP_AS_PROVISIONING, "Selecting network");
@@ -487,22 +534,51 @@ static void open_settings(void) {
         return;
     }
     sync_network_card();
-    (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_SETTINGS);
+    request_status_page(APP_STATUS_PAGE_SETTINGS);
 }
 
 /** Leave the settings page for the home screen. */
 static void close_settings(void) {
-    if (application.status_ui != NULL) {
-        (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
-    }
+    request_status_page(APP_STATUS_PAGE_HOME);
 }
 
 #if APP_AUDIO_ENABLE
+static void sync_mic_icons(void) {
+    if (application.status_ui == NULL) {
+        return;
+    }
+    (void)app_status_ui_set_mic_active(application.status_ui, s_conversation_active);
+    (void)app_status_ui_set_chat_mic_active(application.status_ui, s_conversation_active);
+    (void)app_status_ui_set_mic_muted(application.status_ui, s_mic_muted);
+}
+
+/** Start (or restart) the upstream capture task. Muting never starts a task:
+ *  the already-running one simply skips its sends until unmuted. */
+static void start_uplink_turn(void) {
+    if (!s_conversation_active || s_mic_muted || s_uplink_running) {
+        return;
+    }
+    if (!app_xiaozhi_audio_is_open()) {
+        set_state(APP_AS_WIFI_READY, "Connecting...");
+        return;
+    }
+    if (xTaskCreatePinnedToCoreWithCaps(audio_uplink_task, "audio_up",
+                                        APP_AUDIO_TASK_STACK, NULL,
+                                        APP_AUDIO_TASK_PRIO, NULL, APP_AUDIO_CORE,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGE(TAG, "audio_up task creation failed");
+        set_state(APP_AS_ERROR, "Mic unavailable");
+    } else {
+        s_uplink_running = true;
+    }
+}
+
 /** Start one turn: the microphone icon turns active and the uplink task runs. */
 static void start_conversation(void) {
     if (s_conversation_active) {
         return;
     }
+    s_mic_muted = false;
     if (!app_xiaozhi_audio_is_open()) {
         /* The server ends idle sessions; ask for a new channel and start the
          * turn as soon as it arrives instead of refusing the tap. */
@@ -516,32 +592,16 @@ static void start_conversation(void) {
         return;
     }
     s_conversation_active = true;
-    if (application.status_ui != NULL) {
-        (void)app_status_ui_set_mic_active(application.status_ui, true);
-        (void)app_status_ui_set_chat_mic_active(application.status_ui, true);
-    }
-    if (xTaskCreatePinnedToCoreWithCaps(audio_uplink_task, "audio_up",
-                                        APP_AUDIO_TASK_STACK, NULL,
-                                        APP_AUDIO_TASK_PRIO, NULL, APP_AUDIO_CORE,
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        ESP_LOGE(TAG, "audio_up task creation failed");
-        s_conversation_active = false;
-        if (application.status_ui != NULL) {
-            (void)app_status_ui_set_mic_active(application.status_ui, false);
-            (void)app_status_ui_set_chat_mic_active(application.status_ui, false);
-        }
-        set_state(APP_AS_ERROR, "Mic unavailable");
-    }
+    sync_mic_icons();
+    start_uplink_turn();
 }
 
 /** End the turn. @p interrupt also tells the server to drop the reply. */
 static void stop_conversation(bool interrupt) {
     const bool was_active = s_conversation_active;
     s_conversation_active = false;
-    if (application.status_ui != NULL) {
-        (void)app_status_ui_set_mic_active(application.status_ui, false);
-        (void)app_status_ui_set_chat_mic_active(application.status_ui, false);
-    }
+    s_mic_muted = false;
+    sync_mic_icons();
     if (interrupt && was_active) {
         ESP_LOGI(TAG, "conversation interrupted by the microphone");
         (void)app_xiaozhi_audio_abort();
@@ -560,12 +620,46 @@ static void stop_conversation(bool interrupt) {
 }
 
 /** The microphone icon is a toggle: start a turn, or stop the running one. */
-static void toggle_conversation(void) {
+static void handle_mic_single(void) {
     if (s_conversation_active) {
         stop_conversation(true);
     } else {
         start_conversation();
     }
+}
+
+/** Double tap while speaking pauses the microphone only. The assistant keeps
+ *  its channel and finishes the reply, so the user can hear it in quiet. */
+static void handle_mic_double(void) {
+    if (!s_conversation_active) {
+        start_conversation();
+        return;
+    }
+    s_mic_muted = !s_mic_muted;
+    sync_mic_icons();
+    if (s_mic_muted) {
+        set_status("Listening paused - double-tap to resume");
+        ESP_LOGI(TAG, "microphone muted; the assistant keeps speaking");
+    } else {
+        set_status("Listening resumed");
+        start_uplink_turn();
+    }
+}
+
+/** Record a tap on either microphone icon. Runs on the render task: only the
+ *  count and a flag are touched; GSP setters wait for wifi_picker_task. */
+static void record_mic_tap(void) {
+    const TickType_t now = xTaskGetTickCount();
+    const bool doubled = s_mic_last_tap != 0 &&
+        (now - s_mic_last_tap) <= pdMS_TO_TICKS(APP_MIC_DOUBLE_TAP_MS);
+    if (doubled) {
+        s_mic_tap_count = 2;
+        s_mic_last_tap = 0;
+    } else {
+        s_mic_tap_count = 1;
+        s_mic_last_tap = now;
+    }
+    s_mic_pending = true;
 }
 #endif  /* APP_AUDIO_ENABLE */
 
@@ -587,6 +681,14 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
      * display path cannot be exercised from the host. */
     ESP_LOGI(TAG, "UI event type=%d action=%u scene=%u", (int)event->type,
              (unsigned)event->action_id, (unsigned)event->scene_id);
+    if (event->type == ESP_GSP_EVENT_SCENE_CHANGED) {
+        /* The scene directory is only guaranteed from this event; replay any
+         * page change that was requested while the fade was in progress. */
+        if (event->scene_id == SCENE_ASSISTANT_STATUS) {
+            s_status_scene_settled = true;
+        }
+        return;
+    }
     if (app_status_ui_is_chat_event(event)) {
         s_chat_pending = true;
         return;
@@ -596,7 +698,9 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
         return;
     }
     if (app_status_ui_is_chat_mic_event(event)) {
-        s_chat_mic_pending = true;
+#if APP_AUDIO_ENABLE
+        record_mic_tap();
+#endif
         return;
     }
     if (app_status_ui_is_settings_event(event)) {
@@ -608,7 +712,9 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
         return;
     }
     if (app_status_ui_is_mic_event(event)) {
-        s_mic_pending = true;
+#if APP_AUDIO_ENABLE
+        record_mic_tap();
+#endif
         return;
     }
     if (app_status_ui_is_wifi_card_event(event)) {
@@ -640,6 +746,7 @@ static void show_status_scene(void) {
     // Re-creating it per visit was what exhausted the List quota, and freeing
     // it would leave the framework calling into freed memory.
     application.wifi_picker_active = false;
+    s_status_scene_settled = false;   // replay pending page on SCENE_CHANGED
     esp_gsp_goto_scene(application.ui, SCENE_ASSISTANT_STATUS,
                        ESP_GSP_FADE_THROUGH_BLACK);
 }
@@ -773,7 +880,14 @@ static void refresh_ap_list(void) {
         }
     }
 
-    app_wifi_ui_set_list_hint(application.wifi_ui, count == 0 ? "正在扫描…" : "");
+    /* Keep the connect attempt visible until its result arrives, and keep a
+     * connection error visible for a few seconds instead of blanking it on the
+     * very next 5-second refresh. */
+    if (s_wifi_connecting) {
+        app_wifi_ui_set_list_hint(application.wifi_ui, "Connecting...");
+    } else if (xTaskGetTickCount() >= s_wifi_error_until) {
+        app_wifi_ui_set_list_hint(application.wifi_ui, count == 0 ? "正在扫描…" : "");
+    }
     app_wifi_ui_set_ap_list(application.wifi_ui, aps, count);
 }
 
@@ -814,12 +928,18 @@ static void wifi_picker_task(void *arg) {
     (void)arg;
     uint32_t ticks = 0;
     for (;;) {
+        /* Connect results used to be drained only by assistant_task. That task
+         * deletes itself once the device is online, so a Wi-Fi change made from
+         * the settings page left the result unconsumed and the picker stuck on
+         * "Connecting...". This task lives for the whole application lifetime. */
+        poll_connect_results();
+
         if (!s_ui_page_ready && application.status_ui != NULL) {
             s_ui_page_ready = true;
             /* Both pages compile visible; the first frame has to run before the
              * visibility binds take effect, so the opening page is applied here
              * rather than in app_main where the request would be dropped. */
-            (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
+            request_status_page(APP_STATUS_PAGE_HOME);
         }
 
         if (!s_volume_loaded) {
@@ -849,7 +969,7 @@ static void wifi_picker_task(void *arg) {
                 app_chat_log_clear();
                 s_chat_visible = true;
                 (void)app_status_ui_set_chat_messages(application.status_ui);
-                (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_CHAT);
+                request_status_page(APP_STATUS_PAGE_CHAT);
             }
         }
         if (s_chat_back_pending) {
@@ -862,7 +982,7 @@ static void wifi_picker_task(void *arg) {
                 }
                 (void)app_status_ui_set_chat_mic_active(application.status_ui, false);
 #endif
-                (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_HOME);
+                request_status_page(APP_STATUS_PAGE_HOME);
             }
         }
         if (s_settings_pending) {
@@ -893,7 +1013,14 @@ static void wifi_picker_task(void *arg) {
 #if APP_AUDIO_ENABLE
         if (s_mic_pending) {
             s_mic_pending = false;
-            toggle_conversation();
+            const int taps = s_mic_tap_count;
+            s_mic_tap_count = 0;
+            if (taps == 2) {
+                handle_mic_double();
+            } else {
+                handle_mic_single();
+            }
+            sync_mic_icons();
         }
 #if APP_DIAG_AUTOTURN
         if (s_diag_autoturn_pending && app_xiaozhi_audio_is_open()) {
@@ -906,25 +1033,41 @@ static void wifi_picker_task(void *arg) {
                 app_chat_log_clear();
                 s_chat_visible = true;
                 (void)app_status_ui_set_chat_messages(application.status_ui);
-                (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_CHAT);
+                request_status_page(APP_STATUS_PAGE_CHAT);
             }
-            toggle_conversation();
+            handle_mic_single();
         }
 #endif
-        if (s_chat_mic_pending) {
-            s_chat_mic_pending = false;
-            toggle_conversation();
-            if (application.status_ui != NULL) {
-                (void)app_status_ui_set_chat_mic_active(application.status_ui,
-                                                        s_conversation_active);
-            }
-        }
 #endif
         if (s_picker_back_pending) {
             s_picker_back_pending = false;
             cancel_network_change();
         }
 
+        /* OK on the password page: leave it at once and show progress. These
+         * setters need ordinary task context; doing them in the GSP callback
+         * (render task) could fail silently and look like a dead button. */
+        if (s_wifi_show_connecting_pending) {
+            s_wifi_show_connecting_pending = false;
+            if (application.wifi_ui != NULL && application.wifi_picker_active) {
+                (void)app_wifi_ui_show_list(application.wifi_ui);
+                (void)app_wifi_ui_set_list_hint(application.wifi_ui, "Connecting...");
+            }
+        }
+
+        /* A page change requested during a scene fade is applied here, once the
+         * render task has reported that the status scene is really current. */
+        if (s_status_page_pending && s_status_scene_settled &&
+                !application.wifi_picker_active && application.status_ui != NULL) {
+            s_status_page_pending = false;
+            (void)app_status_ui_show_page(application.status_ui,
+                                          s_status_page_requested);
+        }
+        if (s_sync_card_pending && s_status_scene_settled &&
+                !application.wifi_picker_active && application.status_ui != NULL) {
+            s_sync_card_pending = false;
+            sync_network_card();
+        }
 
         if (s_portal_hint_pending) {
             s_portal_hint_pending = false;
@@ -982,15 +1125,19 @@ static void on_wifi_ui_event(const app_wifi_ui_event_data_t *event, void *ctx) {
             snprintf(job->password, sizeof(job->password), "%s",
                      event->password ? event->password : "");
             s_connect_in_flight = true;
+            s_wifi_connecting = true;
             if (xTaskCreate(wifi_connect_task, "wifi_connect", 6144, job, 4,
                             NULL) != pdPASS) {
                 ESP_LOGE(TAG, "Could not start connect worker");
                 s_connect_in_flight = false;
+                s_wifi_connecting = false;
                 mbedtls_platform_zeroize(job->password, sizeof(job->password));
                 free(job);
                 return;
             }
-            app_wifi_ui_set_list_hint(application.wifi_ui, "Connecting...");
+            /* Leave the password page immediately: the user must see that OK
+             * was accepted. Setters are applied by the picker task, not here. */
+            s_wifi_show_connecting_pending = true;
             break;
         }
         case APP_WIFI_UI_EVENT_RESCAN:
@@ -1014,12 +1161,13 @@ static void cancel_network_change(void) {
     const bool was_changing = s_reprovisioning;
     ESP_LOGI(TAG, "picker BACK pressed (changing=%d)", (int)was_changing);
     s_reprovisioning = false;
+    s_wifi_error_until = 0;
     show_status_scene();
     /* The picker is entered from the settings card, so back goes there. */
     if (application.status_ui != NULL) {
         sync_network_card();
-        (void)app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_SETTINGS);
     }
+    request_status_page(APP_STATUS_PAGE_SETTINGS);
 
     if (app_wifi_prov_is_connected()) {
         return;   // nothing was interrupted
@@ -1036,8 +1184,10 @@ static void cancel_network_change(void) {
     set_state(APP_AS_PROVISIONING, "Provisioning - pick a network here");
 }
 
-/** Drain connect results. Runs on the assistant task, never on the render
- *  task, because app_wifi_ui_* setters are not safe from a GSP callback. */
+/** Drain connect results on the picker task, never on the render task:
+ *  app_wifi_ui_* setters are not safe from a GSP callback. Running here (rather
+ *  than only in the boot-time assistant task) also covers Wi-Fi changes made
+ *  after the device is already online. */
 static void poll_connect_results(void) {
     if (s_connect_queue == NULL) {
         return;
@@ -1047,28 +1197,39 @@ static void poll_connect_results(void) {
         return;
     }
     s_connect_in_flight = false;
+    s_wifi_connecting = false;
     if (done.result == ESP_OK) {
         s_provision_failures = 0;
-        if (s_reprovisioning) {
-            /* A new network was chosen on a running device. The join already
-             * happened inside app_wifi_prov_connect(), which verified the
-             * address before returning, so the transport is the only thing left
-             * pointing at the old network. Reboot so OTA/transport/audio come
-             * up against the new one instead of half-continuing on the old. */
-            set_status("Network changed - restarting");
-            ESP_LOGI(TAG, "network changed on a running device; restarting");
-            vTaskDelay(pdMS_TO_TICKS(800));
-            esp_restart();
+        s_wifi_error_until = 0;
+        s_wifi_show_connecting_pending = false;
+        const bool was_reprovisioning = s_reprovisioning;
+        s_reprovisioning = false;
+        /* The join already happened inside app_wifi_prov_connect(), which
+         * verified the address. Rebooting here would throw away the running
+         * voice session; return to the settings page and show the new network
+         * instead, exactly as the user asked. */
+        if (was_reprovisioning) {
+            ESP_LOGI(TAG, "network changed on a running device; back to settings");
         }
+        if (application.wifi_picker_active) {
+            show_status_scene();
+        }
+        request_status_page(APP_STATUS_PAGE_SETTINGS);
+        /* The page switch is deferred until the status scene is current; the
+         * settings binds are unavailable until then, so refresh the card once
+         * the switch has actually landed. */
+        s_sync_card_pending = true;
+        set_state(APP_AS_WIFI_READY, "Connected");
         ESP_LOGI(TAG, "Credentials accepted; station already joined");
     } else {
         ESP_LOGW(TAG, "Connect rejected: %s", esp_err_to_name(done.result));
-        if (application.wifi_ui != NULL) {
+        if (application.wifi_ui != NULL && application.wifi_picker_active) {
             // Report first, then re-read the list: refresh_ap_list() rewrites
             // the hint, so the error text must be the last word on that line.
             refresh_ap_list();
+            s_wifi_error_until = xTaskGetTickCount() + pdMS_TO_TICKS(8000);
             app_wifi_ui_show_result(application.wifi_ui, false,
-                                    "密码错误或信号太弱");
+                                    "密码不正确，请重试");
             /* The previous network is still up, so the card keeps showing it;
              * say so instead of leaving the user unsure whether they are offline. */
             if (app_wifi_prov_is_connected()) {
@@ -1113,7 +1274,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                     /* The code is what the user came for, so show the page that
                      * carries it. */
                     sync_network_card();
-                    app_status_ui_show_page(application.status_ui, APP_STATUS_PAGE_SETTINGS);
+                    request_status_page(APP_STATUS_PAGE_SETTINGS);
                 }
                 s_awaiting_binding = true;
                 set_state(APP_AS_ACTIVATING, "Waiting for binding");
@@ -1230,18 +1391,20 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             break;
 #if APP_AUDIO_ENABLE
         case APP_XZ_EVT_TTS_STOP:
-            /* The reply finished: the turn is over, so the microphone icon goes
-             * back to idle without waiting for another tap. Any frame still
-             * queued belongs to that finished reply and must not be played:
-             * otherwise the playback task flips the state back to Speaking
-             * right after it went idle. */
-            stop_conversation(false);
+            /* The reply finished, but the conversation stays active: the user
+             * can keep talking without tapping again. Frames still queued from
+             * that reply are dropped so playback cannot flip the state back to
+             * Speaking after the turn boundary. */
             if (s_play_queue != NULL) {
                 audio_frame_t *pending = NULL;
                 while (xQueueReceive(s_play_queue, &pending, 0) == pdTRUE) {
                     heap_caps_free(pending);
                 }
             }
+            set_state(APP_AS_ONLINE_IDLE, "Ready");
+            /* A double tap may have muted the input while the reply played;
+             * stay muted until the user unmutes. */
+            start_uplink_turn();
             break;
 #endif
         case APP_XZ_EVT_WS_AUDIO: {
@@ -1386,6 +1549,7 @@ static void audio_uplink_task(void *arg) {
      * trace logs below are UART-only and stay. */
     if (app_xiaozhi_audio_listen_start() != ESP_OK) {
         set_state(APP_AS_ERROR, "Listen start failed");
+        s_uplink_running = false;
         vTaskDelete(NULL);
         return;
     }
@@ -1394,6 +1558,7 @@ static void audio_uplink_task(void *arg) {
     uint8_t *frame = heap_caps_malloc(APP_AUDIO_FRAME_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (frame == NULL) {
         set_state(APP_AS_ERROR, "Audio buffer failed");
+        s_uplink_running = false;
         vTaskDelete(NULL);
         return;
     }
@@ -1405,8 +1570,15 @@ static void audio_uplink_task(void *arg) {
         if (!s_conversation_active) {
             ESP_LOGI(TAG, "uplink interrupted after %d frames", sent);
             heap_caps_free(frame);
+            s_uplink_running = false;
             vTaskDelete(NULL);
             return;
+        }
+        if (s_mic_muted) {
+            /* Double tap while speaking: keep the channel and let the server
+             * finish the reply, but stop feeding it microphone samples. */
+            vTaskDelay(pdMS_TO_TICKS(APP_XIAOZHI_FRAME_DURATION));
+            continue;
         }
         const bool trace = (i % 25) == 0;
         size_t len = 0;
@@ -1429,6 +1601,7 @@ static void audio_uplink_task(void *arg) {
     heap_caps_free(frame);
 
     if (!s_conversation_active) {
+        s_uplink_running = false;
         vTaskDelete(NULL);
         return;
     }
@@ -1437,6 +1610,7 @@ static void audio_uplink_task(void *arg) {
     snprintf(line, sizeof(line), "Sent %d frames", sent);
     ESP_LOGI(TAG, "utterance sent: %d frames", sent);
     set_state(APP_AS_THINKING, line);
+    s_uplink_running = false;
     vTaskDelete(NULL);
 }
 #endif  /* APP_AUDIO_ENABLE */

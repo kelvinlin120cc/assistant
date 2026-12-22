@@ -32,11 +32,35 @@ extern const uint8_t _binary_assistant_chat_font_end[];
 
 struct app_status_ui {
     esp_gsp_handle_t ui;
+    bool mic_active;
+    bool mic_muted;
 };
 
 static esp_err_t set_bar(esp_gsp_handle_t ui, gsp_component_key_t key, uint32_t rgb) {
     return esp_gsp_component_set_color_rgb888(ui, key, rgb) == ESP_GSP_OK ? ESP_OK
                                                                          : ESP_FAIL;
+}
+
+/** One place owns all four mic icon layers so home/chat cannot drift out of
+ *  sync. The mute sprite sits above both the idle and active sprites; while
+ *  muted the underlying active state is still shown, which tells the user the
+ *  conversation is live even though the upstream stream is paused. */
+static void apply_mic_icons(app_status_ui_handle_t h) {
+    const bool active = h->mic_active;
+    const bool muted = h->mic_muted;
+    (void)esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_MIC_ACTIVE_VISIBLE,
+                              active && !muted);
+    (void)esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_MIC_MUTE_VISIBLE,
+                              muted);
+    (void)esp_gsp_set_visible(h->ui,
+                              GSP_ASSISTANT_STATUS_BIND_CHAT_MIC_ACTIVE_VISIBLE,
+                              active && !muted);
+    (void)esp_gsp_set_visible(h->ui,
+                              GSP_ASSISTANT_STATUS_BIND_CHAT_MIC_IDLE_VISIBLE,
+                              !active || muted);
+    (void)esp_gsp_set_visible(h->ui,
+                              GSP_ASSISTANT_STATUS_BIND_CHAT_MIC_MUTE_VISIBLE,
+                              muted);
 }
 
 esp_err_t app_status_ui_open_bundle(esp_gsp_config_t *out_config) {
@@ -329,26 +353,26 @@ esp_err_t app_status_ui_set_chat_mic_active(app_status_ui_handle_t h, bool activ
     if (!h) {
         return ESP_ERR_INVALID_ARG;
     }
-    esp_gsp_err_t err = esp_gsp_set_visible(
-        h->ui, GSP_ASSISTANT_STATUS_BIND_CHAT_MIC_ACTIVE_VISIBLE, active);
-    if (err == ESP_GSP_OK) {
-        err = esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_CHAT_MIC_IDLE_VISIBLE, !active);
-    }
-    return err == ESP_GSP_OK ? ESP_OK : ESP_FAIL;
+    h->mic_active = active;
+    apply_mic_icons(h);
+    return ESP_OK;
 }
 
 esp_err_t app_status_ui_set_mic_active(app_status_ui_handle_t h, bool active) {
     if (!h) {
         return ESP_ERR_INVALID_ARG;
     }
-    /* The active icon is a second image on the same spot rather than a runtime
-     * image update: two compiled sprites cost 8 KB and switch instantly. */
-    const esp_gsp_err_t err = esp_gsp_set_visible(
-        h->ui, GSP_ASSISTANT_STATUS_BIND_MIC_ACTIVE_VISIBLE, active);
-    if (err != ESP_GSP_OK) {
-        ESP_LOGE(TAG, "set_visible(mic_active,%d) failed: 0x%X", (int)active, (unsigned)err);
-        return ESP_FAIL;
+    h->mic_active = active;
+    apply_mic_icons(h);
+    return ESP_OK;
+}
+
+esp_err_t app_status_ui_set_mic_muted(app_status_ui_handle_t h, bool muted) {
+    if (!h) {
+        return ESP_ERR_INVALID_ARG;
     }
+    h->mic_muted = muted;
+    apply_mic_icons(h);
     return ESP_OK;
 }
 
