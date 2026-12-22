@@ -294,24 +294,6 @@ extern "C" size_t app_wifi_prov_get_ap_list(app_wifi_prov_ap_t *out,
         return 0;
     }
 
-    // The fallback portal keeps its own list; use it while it is up so the
-    // screen matches what the phone sees.
-    if (WifiManager::GetInstance().IsConfigMode()) {
-        const std::vector<wifi_ap_record_t> records =
-            WifiManager::GetInstance().GetAccessPoints();
-        const size_t limit = cap < APP_WIFI_PROV_AP_LIST_MAX ? cap
-                                                             : APP_WIFI_PROV_AP_LIST_MAX;
-        const size_t count = records.size() < limit ? records.size() : limit;
-        for (size_t i = 0; i < count; ++i) {
-            memcpy(out[i].ssid, records[i].ssid, sizeof(out[i].ssid) - 1);
-            out[i].ssid[sizeof(out[i].ssid) - 1] = '\0';
-            out[i].rssi = records[i].rssi;
-            out[i].authmode = records[i].authmode;
-            out[i].channel = records[i].primary;
-        }
-        return app_wifi_prov_ap_shape(out, count, limit);
-    }
-
     const size_t limit = cap < APP_WIFI_PROV_AP_LIST_MAX ? cap
                                                          : APP_WIFI_PROV_AP_LIST_MAX;
     const size_t count = g_scan.records.size() < limit ? g_scan.records.size()
@@ -347,23 +329,6 @@ extern "C" esp_err_t app_wifi_prov_connect(const char *ssid,
     // credential-bearing string must not reach a shared log sink.
     ESP_LOGI(TAG, "On-device connect attempt (ssid_len=%u)", (unsigned)strlen(ssid));
 
-    if (WifiManager::GetInstance().IsConfigMode()) {
-        // Fallback portal is up. Its own ConnectToWifi() stops the AP and joins
-        // the station, and it verifies the credentials before returning.
-        if (!WifiManager::GetInstance().ConnectToWifi(ssid, password)) {
-            ESP_LOGW(TAG, "On-device connect failed (portal path)");
-            return ESP_FAIL;
-        }
-        SsidManager::GetInstance().AddSsid(ssid, password, 0);
-        return ESP_OK;
-    }
-
-    /* Plain station join. This deliberately does not go through the portal's
-     * ConnectToWifi(): that path is tied to the config AP being up. The station
-     * is already running and associated with the old network, so saving the new
-     * credentials and re-associating is enough -- and if the join fails the old
-     * connection is restored, which the portal path could not do because it had
-     * already stopped the station. */
     wifi_config_t cfg{};
     size_t ssid_len = strlen(ssid);
     if (ssid_len > sizeof(cfg.sta.ssid)) {
@@ -387,49 +352,144 @@ extern "C" esp_err_t app_wifi_prov_connect(const char *ssid,
         }
     }
 
-    /* The station is associated with the old network right now. Reconfiguring it
-     * while associated leaves the driver connected to the previous AP, so it has
-     * to be dropped first; that is the one moment the link is down, and it lasts
-     * until the new association completes. */
-    if (WifiManager::GetInstance().IsConnected()) {
-        ESP_LOGI(TAG, "Leaving the current network before joining the chosen one");
-        esp_wifi_disconnect();
-        // Give the driver time to process the disconnect before reconfiguring.
-        vTaskDelay(pdMS_TO_TICKS(300));
-    }
-
-    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "set_config failed: %s", esp_err_to_name(err));
-        return ESP_FAIL;
-    }
-    err = esp_wifi_connect();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "connect failed: %s", esp_err_to_name(err));
-        return ESP_FAIL;
-    }
-
-    // Blocking: the caller runs this on a worker. A long wait is correct here
-    // because success is only known once an address is assigned.
+    auto &wifi = WifiManager::GetInstance();
     constexpr uint32_t kTimeoutMs = 20000;
     constexpr uint32_t kStepMs = 200;
-    for (uint32_t waited = 0; waited < kTimeoutMs; waited += kStepMs) {
-        vTaskDelay(pdMS_TO_TICKS(kStepMs));
-        if (WifiManager::GetInstance().IsConnected()) {
-            ESP_LOGI(TAG, "On-device connect verified");
-            SsidManager::GetInstance().AddSsid(ssid, password, 0);
-            ESP_LOGI(TAG, "Credentials saved for the station");
-            return ESP_OK;
+    auto &ssids = SsidManager::GetInstance();
+    const std::vector<SsidItem> previous_networks = ssids.GetSsidList();
+
+    if (wifi.IsConfigMode()) {
+        // WifiManager manages the captive portal in APSTA mode, but does not
+        // expose the config AP's join helper. Verify the selected credentials
+        // on the station interface first, then hand the station to WifiManager
+        // (which stops the portal) and wait for a DHCP address.
+        ESP_LOGI(TAG, "Provisioning mode: verifying chosen network");
+        (void)esp_wifi_scan_stop();
+        // Drop an unfinished picker scan so its handler cannot consume the
+        // station scans that start below.
+        g_scan.pending = false;
+        xSemaphoreTake(g_scan.done, 0);
+        esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "set_config failed: %s", esp_err_to_name(err));
+            return ESP_FAIL;
         }
+        err = esp_wifi_connect();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "connect failed: %s", esp_err_to_name(err));
+            return ESP_FAIL;
+        }
+
+        wifi_ap_record_t joined{};
+        bool associated = false;
+        for (uint32_t waited = 0; waited < kTimeoutMs; waited += kStepMs) {
+            vTaskDelay(pdMS_TO_TICKS(kStepMs));
+            if (esp_wifi_sta_get_ap_info(&joined) == ESP_OK) {
+                associated = true;
+                break;
+            }
+        }
+        if (!associated) {
+            ESP_LOGW(TAG, "On-device connect was not accepted in provisioning mode");
+            esp_wifi_disconnect();
+            vTaskDelay(pdMS_TO_TICKS(300));
+            return ESP_FAIL;
+        }
+
+        /* Try only the network the user chose. With several saved networks,
+         * WifiStation picks the strongest visible one, which could be a
+         * different SSID and make a correct password look like a failure. */
+        ssids.Clear();
+        ssids.AddSsid(ssid, password, joined.primary);
+        wifi.StartStation();
+        for (uint32_t waited = 0; waited < kTimeoutMs; waited += kStepMs) {
+            vTaskDelay(pdMS_TO_TICKS(kStepMs));
+            if (wifi.IsConnected() && wifi.GetSsid() == ssid) {
+                ESP_LOGI(TAG, "On-device connect verified");
+                for (const SsidItem &item : previous_networks) {
+                    if (item.ssid != ssid) {
+                        ssids.AddSsid(item.ssid, item.password, item.channel);
+                    }
+                }
+                return ESP_OK;
+            }
+        }
+
+        ESP_LOGW(TAG, "Station did not acquire an address after provisioning");
+        ssids.Clear();
+        for (const SsidItem &item : previous_networks) {
+            ssids.AddSsid(item.ssid, item.password, item.channel);
+        }
+        wifi.StartConfigAp();
+        return ESP_FAIL;
     }
 
-    ESP_LOGW(TAG, "On-device connect timed out");
-    // Put the previous network back so a typo does not leave the device offline.
-    // The saved list still holds the old credentials, so restarting the station
-    // makes it rejoin them.
-    esp_wifi_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(300));
-    WifiManager::GetInstance().StartStation();
+    /* Station is already active. Calling esp_wifi_disconnect() here made the
+     * library's own reconnect handler race our esp_wifi_set_config(), which
+     * failed with ESP_ERR_WIFI_STATE for the right password. Stop and restart
+     * the station through its owner instead: save the chosen network at the
+     * front of the list, then let WifiStation reconnect using the normal path.
+     * Restore the previous list if the new network does not obtain an IP. */
+    g_scan.pending = false;
+    xSemaphoreTake(g_scan.done, 0);
+    ssids.Clear();
+    ssids.AddSsid(ssid, password, cfg.sta.channel);
+    ESP_LOGI(TAG, "Switching station to the selected network");
+    wifi.StopStation();
+    /* Stopping the station keeps the previous STA configuration in the driver.
+     * Without replacing it while stopped, esp_wifi_start() immediately
+     * rejoins the old network before WifiStation's scan even runs. */
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    if (err == ESP_OK) {
+        wifi.StartStation();
+        for (uint32_t waited = 0; waited < kTimeoutMs; waited += kStepMs) {
+            vTaskDelay(pdMS_TO_TICKS(kStepMs));
+            if (wifi.IsConnected()) {
+                if (wifi.GetSsid() == ssid) {
+                    ESP_LOGI(TAG, "On-device connect verified as %s", ssid);
+                    for (const SsidItem &item : previous_networks) {
+                        if (item.ssid != ssid) {
+                            ssids.AddSsid(item.ssid, item.password, item.channel);
+                        }
+                    }
+                    return ESP_OK;
+                }
+                ESP_LOGW(TAG, "Station joined a different saved network while switching");
+                break;
+            }
+        }
+    } else {
+        ESP_LOGW(TAG, "set_config failed before station restart: %s",
+                 esp_err_to_name(err));
+    }
+
+    ESP_LOGW(TAG, "On-device connect failed; restoring the previous network");
+    ssids.Clear();
+    for (const SsidItem &item : previous_networks) {
+        ssids.AddSsid(item.ssid, item.password, item.channel);
+    }
+    wifi.StopStation();
+    if (!previous_networks.empty()) {
+        const SsidItem &prev = previous_networks.front();
+        wifi_config_t old{};
+        size_t old_ssid_len = prev.ssid.size();
+        if (old_ssid_len > sizeof(old.sta.ssid)) {
+            old_ssid_len = sizeof(old.sta.ssid);
+        }
+        memcpy(old.sta.ssid, prev.ssid.data(), old_ssid_len);
+        size_t old_pass_len = prev.password.size();
+        if (old_pass_len > sizeof(old.sta.password)) {
+            old_pass_len = sizeof(old.sta.password);
+        }
+        memcpy(old.sta.password, prev.password.data(), old_pass_len);
+        old.sta.channel = prev.channel;
+        old.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+        old.sta.failure_retry_cnt = 2;
+        esp_err_t restore_err = esp_wifi_set_config(WIFI_IF_STA, &old);
+        if (restore_err != ESP_OK) {
+            ESP_LOGW(TAG, "restore STA config failed: %s", esp_err_to_name(restore_err));
+        }
+    }
+    wifi.StartStation();
     return ESP_FAIL;
 }
-

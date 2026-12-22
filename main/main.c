@@ -7,6 +7,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/idf_additions.h"
 
 #include "app_assistant_state.h"
 #include "app_audio_bridge.h"
@@ -54,6 +55,12 @@ static struct {
  * keeps listening for ten minutes while the code stays visible. */
 #define ACTIVATE_POLL_MAX 120
 #define ACTIVATE_POLL_DELAY_MS 5000
+/* OTA retry: a failed query (DNS/TLS/socket) must not end the task, or the
+ * settings page stays at "waiting for network" even after Wi-Fi recovers.
+ * esp_http_client_cleanup() releases the socket on each attempt, but a tight
+ * TLS loop still exhausted the pool, so keep a generous interval. */
+#define OTA_RETRY_MAX 60
+#define OTA_RETRY_DELAY_MS 5000
 /** Loopback iterations between failure logs: 5 ms per frame, so ~5 s. */
 #define APP_LOOPBACK_LOG_EVERY 1000U
 /** Largest Opus packet the transport carries: a 60 ms packet is three frames of
@@ -78,6 +85,20 @@ static struct {
 /** Core for the audio tasks. Pinned away from the default so the display/
  *  present pipeline on the other core is not competing with Opus work. */
 #define APP_AUDIO_CORE 0
+
+/** Downlink jitter buffer. The server can send a whole reply in bursts, so the
+ *  old 6-slot queue (~360 ms) dropped many 60 ms frames. 512 slots hold about
+ *  30 s of audio in PSRAM while playback consumes one frame every ~60 ms. */
+#define PLAY_QUEUE_DEPTH 512
+#define PLAYBACK_POLL_MS 20
+/** Start playback only after a few frames accumulate (or a short grace when
+ *  the stream is sparse), so jitter does not immediately become an underrun. */
+#define PLAYBACK_PREBUFFER_FRAMES 4
+#define PLAYBACK_PREBUFFER_WAIT_MS 150
+/** After TTS_STOP, wait for the queue to drain and allow trailing packets to
+ *  arrive before returning to listening. */
+#define PLAYBACK_DRAIN_GRACE_MS 300
+#define PLAYBACK_STATS_EVERY 64
 
 
 /** Start one listening turn automatically when the audio channel opens.
@@ -256,6 +277,14 @@ static volatile bool s_picker_back_pending;
 /** Downlink audio frames received on the websocket; evidence for the playback
  *  stage before any decoder exists. */
 static volatile uint32_t s_audio_frames_rx;
+static volatile uint32_t s_audio_frames_dropped;
+/** TTS_STOP arrives when the server has finished sending, usually well before
+ *  the speaker has finished playing the buffered reply. The playback task is
+ *  the only owner of the end-of-reply transition. */
+static volatile bool s_tts_stream_ended;
+static volatile bool s_playback_drop;
+static volatile TickType_t s_tts_stop_tick;
+static volatile TickType_t s_last_playback_tick;
 
 /** One audio frame on its way between the network and the codec. Sized for the
  *  RFC 6716 maximum so a queued frame can never be truncated. */
@@ -592,6 +621,8 @@ static void start_conversation(void) {
         return;
     }
     s_conversation_active = true;
+    s_playback_drop = false;
+    s_tts_stream_ended = false;
     sync_mic_icons();
     start_uplink_turn();
 }
@@ -605,16 +636,19 @@ static void stop_conversation(bool interrupt) {
     if (interrupt && was_active) {
         ESP_LOGI(TAG, "conversation interrupted by the microphone");
         (void)app_xiaozhi_audio_abort();
-        /* Drop whatever the reply had already queued: the user asked for quiet.
-         * The frames are PSRAM blocks, so release them rather than leak. */
+    }
+    if (was_active) {
+        /* Drop whatever the reply had already queued: the user asked for quiet
+         * or the channel ended. Keep dropping late UDP frames until the user
+         * starts a new conversation. */
+        s_playback_drop = true;
+        s_tts_stream_ended = false;
         if (s_play_queue != NULL) {
             audio_frame_t *pending = NULL;
             while (xQueueReceive(s_play_queue, &pending, 0) == pdTRUE) {
                 heap_caps_free(pending);
             }
         }
-    }
-    if (was_active) {
         set_state(APP_AS_ONLINE_IDLE, "Ready");
     }
 }
@@ -687,6 +721,8 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
         if (event->scene_id == SCENE_ASSISTANT_STATUS) {
             s_status_scene_settled = true;
         }
+        /* The picker binds its list only after its scene is current. */
+        (void)app_wifi_ui_handle_gsp_event(application.wifi_ui, event);
         return;
     }
     if (app_status_ui_is_chat_event(event)) {
@@ -936,6 +972,10 @@ static void wifi_picker_task(void *arg) {
 
         if (!s_ui_page_ready && application.status_ui != NULL) {
             s_ui_page_ready = true;
+            /* ESP-GSP 1.12 reports navigation settlements, not the initial
+             * scene. The bundle opens on scene 0, so mark it current here;
+             * otherwise page changes stay pending forever on a cold boot. */
+            s_status_scene_settled = true;
             /* Both pages compile visible; the first frame has to run before the
              * visibility binds take effect, so the opening page is applied here
              * rather than in app_main where the request would be dropped. */
@@ -1391,28 +1431,22 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             break;
 #if APP_AUDIO_ENABLE
         case APP_XZ_EVT_TTS_STOP:
-            /* The reply finished, but the conversation stays active: the user
-             * can keep talking without tapping again. Frames still queued from
-             * that reply are dropped so playback cannot flip the state back to
-             * Speaking after the turn boundary. */
-            if (s_play_queue != NULL) {
-                audio_frame_t *pending = NULL;
-                while (xQueueReceive(s_play_queue, &pending, 0) == pdTRUE) {
-                    heap_caps_free(pending);
-                }
+            /* The server stopped generating; buffered speech still has to be
+             * played. The playback task completes the turn once its queue is
+             * empty and the trailing-packet grace has elapsed. A STOP that
+             * belongs to an interrupted reply must not affect the next turn. */
+            if (!s_playback_drop) {
+                s_tts_stop_tick = xTaskGetTickCount();
+                s_tts_stream_ended = true;
             }
-            set_state(APP_AS_ONLINE_IDLE, "Ready");
-            /* A double tap may have muted the input while the reply played;
-             * stay muted until the user unmutes. */
-            start_uplink_turn();
             break;
 #endif
         case APP_XZ_EVT_WS_AUDIO: {
             /* Decrypted Opus frame from the transport: hand it to the playback
              * task instead of decoding inside the receive callback. */
             ++s_audio_frames_rx;
-            if (s_play_queue != NULL && data != NULL && len > 0 &&
-                    len <= APP_AUDIO_FRAME_MAX) {
+            if (s_play_queue != NULL && !s_playback_drop && data != NULL &&
+                    len > 0 && len <= APP_AUDIO_FRAME_MAX) {
                 /* Frames live in PSRAM and the queue carries pointers: a queue
                  * of inline frames costs ~8 KiB of internal RAM, which starved
                  * the display DMA path (ESP_ERR_NO_MEM from the SPI panel IO). */
@@ -1422,7 +1456,14 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                     frame->len = (uint16_t)len;
                     memcpy(frame->data, data, len);
                     if (xQueueSend(s_play_queue, &frame, 0) != pdTRUE) {
-                        ESP_LOGW(TAG, "playback queue full; dropping frame");
+                        ++s_audio_frames_dropped;
+                        if (s_audio_frames_dropped == 1 ||
+                                (s_audio_frames_dropped % 16u) == 1u) {
+                            ESP_LOGW(TAG,
+                                     "playback queue full; dropped=%lu queued=%u",
+                                     (unsigned long)s_audio_frames_dropped,
+                                     (unsigned)uxQueueMessagesWaiting(s_play_queue));
+                        }
                         heap_caps_free(frame);
                     }
                 }
@@ -1522,19 +1563,78 @@ static void on_wifi_event(app_wifi_prov_event_t event, const char *data, void *c
  *  datagram. */
 static void audio_playback_task(void *arg) {
     (void)arg;
+    bool reply_started = false;
+    uint32_t played = 0;
     for (;;) {
+        if (s_playback_drop) {
+            reply_started = false;
+            vTaskDelay(pdMS_TO_TICKS(PLAYBACK_POLL_MS));
+            continue;
+        }
+
         audio_frame_t *frame = NULL;
-        if (xQueueReceive(s_play_queue, &frame, portMAX_DELAY) != pdTRUE || frame == NULL) {
+        if (xQueueReceive(s_play_queue, &frame, pdMS_TO_TICKS(PLAYBACK_POLL_MS)) != pdTRUE) {
+            /* The server's TTS_STOP marks the end of generation, not the end of
+             * playback. Only return to idle after the queue has drained and no
+             * trailing packet has arrived during the grace period. */
+            if (!s_tts_stream_ended || s_playback_drop ||
+                    uxQueueMessagesWaiting(s_play_queue) != 0) {
+                continue;
+            }
+            const TickType_t now = xTaskGetTickCount();
+            const TickType_t last = s_last_playback_tick;
+            if ((TickType_t)(now - s_tts_stop_tick) >=
+                        pdMS_TO_TICKS(PLAYBACK_DRAIN_GRACE_MS) &&
+                    (last == 0 || (TickType_t)(now - last) >=
+                                       pdMS_TO_TICKS(PLAYBACK_DRAIN_GRACE_MS))) {
+                s_tts_stream_ended = false;
+                reply_started = false;
+                set_state(APP_AS_ONLINE_IDLE, "Ready");
+                start_uplink_turn();
+            }
+            continue;
+        }
+        if (frame == NULL) {
+            continue;
+        }
+        if (!reply_started) {
+            const TickType_t buffered_at = xTaskGetTickCount();
+            while (uxQueueMessagesWaiting(s_play_queue) + 1 < PLAYBACK_PREBUFFER_FRAMES &&
+                   (TickType_t)(xTaskGetTickCount() - buffered_at) <
+                       pdMS_TO_TICKS(PLAYBACK_PREBUFFER_WAIT_MS) &&
+                   !s_tts_stream_ended && !s_playback_drop) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+            }
+            reply_started = true;
+        }
+        if (s_playback_drop) {
+            heap_caps_free(frame);
+            reply_started = false;
             continue;
         }
         if (app_assistant_state_get() != APP_AS_SPEAKING) {
             set_state(APP_AS_SPEAKING, "Speaking");
         }
         const esp_err_t err = app_audio_bridge_play_opus(frame->data, frame->len);
+        s_last_playback_tick = xTaskGetTickCount();
+        heap_caps_free(frame);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "playback failed: %s", esp_err_to_name(err));
+        } else {
+            ++played;
+            if ((played % PLAYBACK_STATS_EVERY) == 0) {
+                app_audio_bridge_stats_t stats;
+                if (app_audio_bridge_get_stats(&stats) == ESP_OK) {
+                    ESP_LOGI(TAG,
+                             "playback: played=%u queued=%u last=%dms max=%dms dropped=%u",
+                             (unsigned)played,
+                             (unsigned)uxQueueMessagesWaiting(s_play_queue),
+                             (int)stats.latency_ms_last,
+                             (int)stats.latency_ms_max,
+                             (unsigned)s_audio_frames_dropped);
+                }
+            }
         }
-        heap_caps_free(frame);
     }
 }
 
@@ -1703,8 +1803,33 @@ static void assistant_task(void *arg) {
     /* P3: OTA query -> activation loop -> refreshed OTA config. */
     app_xiaozhi_ota_t ota;
     set_state(APP_AS_WIFI_READY, "Querying OTA");
-    if (app_xiaozhi_ota_query(&ota) != ESP_OK) {
+    /* The first query often races Wi-Fi's DNS readiness: the IP is up, but
+     * getaddrinfo() still returns EAI_AGAIN. Deleting the task here left the
+     * settings page stuck at "waiting for network" forever, even when the
+     * user later switched to a working network. Retry while the station is
+     * associated, and show a distinct failure state instead of "offline". */
+    bool ota_ready = false;
+    for (int attempt = 0; attempt < OTA_RETRY_MAX && !ota_ready; ++attempt) {
+        if (!app_wifi_prov_is_connected()) {
+            set_state(APP_AS_WIFI_CONNECTING, "Waiting for Wi-Fi");
+            vTaskDelay(pdMS_TO_TICKS(OTA_RETRY_DELAY_MS));
+            continue;
+        }
+        if (app_xiaozhi_ota_query(&ota) == ESP_OK) {
+            ota_ready = true;
+            break;
+        }
+        apply_activation(APP_STATUS_ACT_FAILED, NULL);
         set_state(APP_AS_ERROR, "OTA query failed");
+        if (attempt + 1 < OTA_RETRY_MAX) {
+            ESP_LOGW(TAG, "OTA query failed (%d/%d); retrying in %d s",
+                     attempt + 1, OTA_RETRY_MAX, OTA_RETRY_DELAY_MS / 1000);
+            vTaskDelay(pdMS_TO_TICKS(OTA_RETRY_DELAY_MS));
+        }
+    }
+    if (!ota_ready) {
+        ESP_LOGE(TAG, "OTA query exhausted %d retries", OTA_RETRY_MAX);
+        set_state(APP_AS_ERROR, "OTA unavailable");
         vTaskDelete(NULL);
         return;
     }
@@ -1796,9 +1921,10 @@ void app_main(void) {
         return;
     }
 
-    /* Playback queue: about a third of a second of downlink audio. Frames are
-     * dropped when it fills rather than blocking the transport callback. */
-    s_play_queue = xQueueCreate(6, sizeof(audio_frame_t *));
+    /* Downlink jitter buffer. The queue object itself lives in PSRAM so the
+     * larger capacity does not consume the scarce internal DMA-capable heap. */
+    s_play_queue = xQueueCreateWithCaps(PLAY_QUEUE_DEPTH, sizeof(audio_frame_t *),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (s_play_queue == NULL) {
         ESP_LOGE(TAG, "Could not create playback queue");
         return;

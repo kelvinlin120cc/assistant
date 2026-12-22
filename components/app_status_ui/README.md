@@ -7,7 +7,8 @@ status text and the chat transcript.
 
 ## Dependencies
 
-- `esp-gsp` 1.5.1, scene compiled by `mosaico_gsp_add_ui_bundle`.
+- `esp-gsp` 1.12.1, scenes compiled into one deployable bundle by the
+  application's `mosaico_gsp_add_ui_bundle_scenes` helper.
 - `app_chat_log` for the chat transcript; the `message_list` source reads it
   on the render task while the MQTT task owns writes under its own lock.
 - FreeType (`gsp_enable_freetype()`) with the static

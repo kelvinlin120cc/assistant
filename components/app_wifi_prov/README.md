@@ -30,13 +30,15 @@ app_wifi_prov_start();  // saved Wi-Fi, else SoftAP portal
 
 ## Credential persistence (library gap)
 
-`WifiManager::ConnectToWifi()` only verifies that the AP accepts the
-credentials and then disconnects; it does not save them. The library persists
-credentials from its captive-portal form handler only. `app_wifi_prov_connect()`
-therefore calls `SsidManager::AddSsid()` itself after a verified association, so
-`app_wifi_prov_start()` finds the saved network on the next call and boots into
-station mode. Without that call the device reports "No saved Wi-Fi" right after
-a successful on-device connect and reopens the SoftAP.
+`78/esp-wifi-connect` 3.3.3 does not expose the config AP's scan list or its
+`ConnectToWifi()`/`GetAccessPoints()` helpers through `WifiManager`.
+`app_wifi_prov` keeps its own scan snapshot for the picker. In provisioning
+mode, `app_wifi_prov_connect()` verifies the chosen credentials by associating
+on the config AP's station interface, saves them with `SsidManager::AddSsid()`,
+then calls `WifiManager::StartStation()` to stop the portal and obtain a DHCP
+address. If the station does not connect, it restarts the config AP for retry.
 
 The saved channel is `0` (unknown) because the library keeps the last connected
-channel private; the station then scans all channels on the next boot.
+channel private when saving from station mode; the station then scans all
+channels on the next boot. The provisioning path saves the channel reported by
+the verified association.

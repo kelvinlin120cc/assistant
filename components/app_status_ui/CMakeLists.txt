@@ -22,5 +22,5 @@ target_add_binary_data(${COMPONENT_LIB}
     "ui/fonts/NotoSansSC-Regular-dynamic.ttf" BINARY
     RENAME_TO "assistant_chat_font" ALIGN 16)
 
-include("${MOSAICO_UTILS_ROOT}/mosaico-tools/cmake/gsp_bundle.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/gsp_ui_bundle.cmake")
 mosaico_gsp_add_ui_bundle_scenes(${COMPONENT_LIB} ${mosaico_ui_bundle_scenes})

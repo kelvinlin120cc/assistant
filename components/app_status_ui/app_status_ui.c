@@ -248,6 +248,7 @@ esp_err_t app_status_ui_show_page(app_status_ui_handle_t h, app_status_page_t pa
                  (unsigned)config, (unsigned)transcript);
         return ESP_FAIL;
     }
+    ESP_LOGI(TAG, "show_page(%d) applied", (int)page);
     if (chat) {
         (void)app_status_ui_set_chat_messages(h);
     }
