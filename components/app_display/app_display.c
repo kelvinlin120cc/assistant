@@ -87,12 +87,23 @@ static esp_err_t board_touch_init(esp_lcd_touch_handle_t *out_touch)
 static bool s_vol_gesture_active;
 static uint16_t s_vol_gesture_y;
 static int s_vol_gesture_base;
+static bool s_raw_touch_prev;
+static esp_lcd_touch_handle_t s_touch_handle;
 
 static void volume_gesture_coordinates(esp_lcd_touch_handle_t tp, uint16_t *x,
                                        uint16_t *y, uint16_t *strength,
                                        uint8_t *point_num, uint8_t max_point_num) {
     (void)tp; (void)strength; (void)max_point_num;
-    if (point_num == NULL || *point_num == 0) {
+    const bool touched = point_num != NULL && *point_num > 0;
+    if (touched != s_raw_touch_prev) {
+        s_raw_touch_prev = touched;
+        if (touched) {
+            ESP_LOGI(TAG, "raw touch press %u,%u", (unsigned)x[0], (unsigned)y[0]);
+        } else {
+            ESP_LOGI(TAG, "raw touch release");
+        }
+    }
+    if (!touched) {
         s_vol_gesture_active = false;
         return;
     }
@@ -136,7 +147,18 @@ esp_err_t app_display_init(esp_gsp_esp_lcd_config_t *out_config)
     ESP_RETURN_ON_ERROR(board_touch_init(&config.touch), TAG, "touch initialization");
     if (config.touch != NULL) {
         config.touch->config.process_coordinates = volume_gesture_coordinates;
+        s_touch_handle = config.touch;
+        /* GSP's interrupt-driven touch reader can stop delivering samples after
+         * a scene switch on this board. The application polls this handle and
+         * injects logical pointers instead; keep the handle out of GSP so the
+         * INT callback stays unclaimed and there is only one reader. */
+        config.touch = NULL;
     }
     *out_config = config;
     return ESP_OK;
+}
+
+esp_lcd_touch_handle_t app_display_get_touch(void)
+{
+    return s_touch_handle;
 }

@@ -24,6 +24,7 @@
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_gsp_debug.h"
 #include "iris_ota_support.h"
 #include "iris_screen_mirror.h"
 #include "mbedtls/platform_util.h"
@@ -128,6 +129,9 @@ static struct {
  *  disabled in release firmware; it exists only to capture one server reply
  *  without requiring a physical touch during debugging. */
 #define APP_DIAG_AUTOTURN 0
+/** Temporary diagnostic: inject a logical BACK tap periodically to check
+ *  GSP's input pipeline independently of the physical touch controller. */
+#define APP_DIAG_INJECT_BACK 1
 /** Picker housekeeping period. Short so a CHANGE WIFI tap is serviced quickly;
  *  the AP snapshot itself is refreshed every APP_AP_REFRESH_TICKS of these. */
 #define APP_PICKER_TICK_MS 500
@@ -1160,6 +1164,53 @@ static void wifi_picker_task(void *arg) {
     }
 }
 
+/** Poll the CST9220 directly and feed logical pointers into GSP.
+ *
+ *  GSP's interrupt-driven touch reader stopped delivering samples after a
+ *  scene switch on this board, so settings BACK and other buttons appeared
+ *  dead even though GSP's hit testing worked. Polling the BSP handle is
+ *  independent of the INT callback and keeps every scene's widgets alive. */
+static void touch_bridge_task(void *arg)
+{
+    (void)arg;
+    esp_lcd_touch_handle_t tp = app_display_get_touch();
+    if (tp == NULL) {
+        ESP_LOGW(TAG, "touch bridge disabled: no touch handle");
+        vTaskDelete(NULL);
+        return;
+    }
+    esp_lcd_touch_point_data_t data[1];
+    uint8_t point_cnt = 0;
+    bool pressed_prev = false;
+    uint16_t last_x = 0;
+    uint16_t last_y = 0;
+    while (true) {
+        /* CST9220 caches its report in tp->data; read_data performs the I2C
+         * transfer and get_data only exposes those cached coordinates. */
+        esp_err_t err = esp_lcd_touch_read_data(tp);
+        if (err == ESP_OK) {
+            err = esp_lcd_touch_get_data(tp, data, &point_cnt, 1);
+        } else {
+            point_cnt = 0;
+        }
+        const bool pressed = (err == ESP_OK && point_cnt > 0);
+        const uint16_t x = pressed ? data[0].x : 0;
+        const uint16_t y = pressed ? data[0].y : 0;
+        if (pressed != pressed_prev) {
+            pressed_prev = pressed;
+            ESP_LOGI(TAG, "touch bridge %s %u,%u", pressed ? "press" : "release",
+                     (unsigned)x, (unsigned)y);
+            (void)esp_gsp_inject_touch(application.ui, (int16_t)x, (int16_t)y, pressed);
+            on_global_pointer((int32_t)x, (int32_t)y, pressed, NULL);
+        } else if (pressed && (x != last_x || y != last_y)) {
+            (void)esp_gsp_inject_touch(application.ui, (int16_t)x, (int16_t)y, true);
+        }
+        last_x = x;
+        last_y = y;
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+}
+
 /** Blocking connect, deliberately off both the UI and Wi-Fi event tasks:
  *  app_wifi_prov_connect() retries association for up to ~25 s. */
 static void wifi_connect_task(void *arg) {
@@ -1957,6 +2008,7 @@ void app_main(void) {
      * status page's CHANGE WIFI control and the picker's taps. Register before
      * any scene switch so the picker's deferred bind is never missed. */
     ESP_ERROR_CHECK(esp_gsp_on_event(application.ui, on_ui_event, NULL));
+    xTaskCreate(touch_bridge_task, "touch_bridge", 4096, NULL, 5, NULL);
 
     // Single-slot queue: one connect attempt is in flight at a time.
     s_connect_queue = xQueueCreate(1, sizeof(wifi_connect_result_t));
