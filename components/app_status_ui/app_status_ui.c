@@ -34,6 +34,7 @@ struct app_status_ui {
     esp_gsp_handle_t ui;
     bool mic_active;
     bool mic_muted;
+    bool home_ready;
 };
 
 static esp_err_t set_bar(esp_gsp_handle_t ui, gsp_component_key_t key, uint32_t rgb) {
@@ -48,19 +49,28 @@ static esp_err_t set_bar(esp_gsp_handle_t ui, gsp_component_key_t key, uint32_t 
 static void apply_mic_icons(app_status_ui_handle_t h) {
     const bool active = h->mic_active;
     const bool muted = h->mic_muted;
+    const bool ready = h->home_ready;
     (void)esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_MIC_ACTIVE_VISIBLE,
-                              active && !muted);
+                              ready && active && !muted);
+    (void)esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_MIC_IDLE_VISIBLE,
+                              ready && !active && !muted);
     (void)esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_MIC_MUTE_VISIBLE,
-                              muted);
+                              ready && muted);
+    (void)esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_MIC_DISABLED_VISIBLE,
+                              !ready);
+    (void)esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_CHAT_ICON_VISIBLE,
+                              ready);
+    (void)esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_CHAT_DISABLED_VISIBLE,
+                              !ready);
     (void)esp_gsp_set_visible(h->ui,
                               GSP_ASSISTANT_STATUS_BIND_CHAT_MIC_ACTIVE_VISIBLE,
-                              active && !muted);
+                              ready && active && !muted);
     (void)esp_gsp_set_visible(h->ui,
                               GSP_ASSISTANT_STATUS_BIND_CHAT_MIC_IDLE_VISIBLE,
-                              !active || muted);
+                              ready && (!active || muted));
     (void)esp_gsp_set_visible(h->ui,
                               GSP_ASSISTANT_STATUS_BIND_CHAT_MIC_MUTE_VISIBLE,
-                              muted);
+                              ready && muted);
 }
 
 esp_err_t app_status_ui_open_bundle(esp_gsp_config_t *out_config) {
@@ -104,6 +114,7 @@ esp_err_t app_status_ui_create(esp_gsp_handle_t ui, app_status_ui_handle_t *out)
     (void)app_status_ui_set_network(h, false, NULL, 0);
     (void)app_status_ui_show_page(h, APP_STATUS_PAGE_HOME);
     (void)app_status_ui_set_volume(h, 50, false);
+    (void)app_status_ui_set_home_ready(h, false);
     return ESP_OK;
 }
 
@@ -373,6 +384,15 @@ esp_err_t app_status_ui_set_mic_muted(app_status_ui_handle_t h, bool muted) {
         return ESP_ERR_INVALID_ARG;
     }
     h->mic_muted = muted;
+    apply_mic_icons(h);
+    return ESP_OK;
+}
+
+esp_err_t app_status_ui_set_home_ready(app_status_ui_handle_t h, bool ready) {
+    if (!h) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    h->home_ready = ready;
     apply_mic_icons(h);
     return ESP_OK;
 }

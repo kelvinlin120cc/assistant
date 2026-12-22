@@ -390,10 +390,23 @@ static unsigned bars_from_rssi(int rssi) {
 }
 
 /** Refresh the settings network card from the driver. */
+static bool home_is_ready(void) {
+    return app_wifi_prov_is_connected() && s_activation == APP_STATUS_ACT_BOUND;
+}
+
+/** Grey out the home microphone and chat controls until Wi-Fi is configured
+ *  and the device has completed platform activation. */
+static void sync_home_ready(void) {
+    if (application.status_ui != NULL) {
+        (void)app_status_ui_set_home_ready(application.status_ui, home_is_ready());
+    }
+}
+
 static void sync_network_card(void) {
     if (application.status_ui == NULL) {
         return;
     }
+    sync_home_ready();
     /* Binds belong to the scene that owns them. While the picker is on screen
      * the settings page is not the current scene, so its binds do not resolve
      * and the update is rejected with "Unknown bind ID" -- pointless work that
@@ -425,6 +438,7 @@ static void apply_activation(app_status_activation_t state, const char *code) {
     if (application.status_ui != NULL) {
         (void)app_status_ui_set_activation(application.status_ui, state, s_activation_code);
     }
+    sync_home_ready();
 }
 
 static void volume_apply_ui(void) {
@@ -533,6 +547,20 @@ static void request_status_page(app_status_page_t page) {
     }
 }
 
+/** Raw pointer fallback for the settings BACK button. A scene switch after
+ *  Wi-Fi provisioning can leave GSP's hit test stale until the next touch, so
+ *  the framework CALL never arrives for the first BACK tap. The tap still
+ *  reaches the pointer observer; setting the same flag the CALL handler uses
+ *  makes that first tap work, and a duplicate CALL is harmless. */
+static void on_global_pointer(int32_t x, int32_t y, bool pressed, void *ctx) {
+    (void)ctx;
+    if (!pressed && s_status_scene_settled && !application.wifi_picker_active &&
+            s_status_page_requested == APP_STATUS_PAGE_SETTINGS &&
+            x >= 24 && x <= 120 && y >= 20 && y <= 64) {
+        s_back_pending = true;
+    }
+}
+
 /** Status-page action: reopen provisioning on a running device.
  *
  *  The list is served by a station-mode scan, so opening it does not touch the
@@ -605,6 +633,10 @@ static void start_uplink_turn(void) {
 /** Start one turn: the microphone icon turns active and the uplink task runs. */
 static void start_conversation(void) {
     if (s_conversation_active) {
+        return;
+    }
+    if (!home_is_ready()) {
+        ESP_LOGI(TAG, "microphone tapped before Wi-Fi and activation are ready");
         return;
     }
     s_mic_muted = false;
@@ -833,6 +865,8 @@ static void show_wifi_scene(void) {
             .event_ctx = NULL,
             .on_ready = on_wifi_picker_ready,
             .ready_ctx = NULL,
+            .on_pointer = on_global_pointer,
+            .pointer_ctx = NULL,
         };
         // create() only registers the scene listener now; it does NOT bind. The
         // bind runs from ESP_GSP_EVENT_SCENE_CHANGED once the scene is really
@@ -996,7 +1030,7 @@ static void wifi_picker_task(void *arg) {
 
         if (s_chat_pending) {
             s_chat_pending = false;
-            if (application.status_ui != NULL) {
+            if (application.status_ui != NULL && home_is_ready()) {
                 /* Every visit starts a fresh transcript with the mic off. The
                  * bottom control is a toggle and the server's TTS stop turns it
                  * back off, so entering the page must not start a turn. */

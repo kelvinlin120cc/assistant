@@ -62,6 +62,8 @@ struct app_wifi_ui {
     void *event_ctx;
     app_wifi_ui_ready_cb_t on_ready;
     void *ready_ctx;
+    app_wifi_ui_pointer_cb_t on_pointer;
+    void *pointer_ctx;
 
     app_wifi_ui_page_t page;
     esp_gsp_list_t list;
@@ -347,6 +349,10 @@ static void on_pointer_sample(esp_gsp_handle_t gsp, int32_t x, int32_t y,
         return;
     }
     (void)gsp;
+
+    if (h->on_pointer != NULL) {
+        h->on_pointer(x, y, pressed, h->pointer_ctx);
+    }
 
     static app_wifi_ui_handle_t press_owner;
     static int32_t press_x, press_y;

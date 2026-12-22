@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include <stdbool.h>
@@ -61,12 +61,20 @@ typedef void (*app_wifi_ui_cb_t)(const app_wifi_ui_event_data_t *event,
  *  binding only exists after the scene is live. */
 typedef void (*app_wifi_ui_ready_cb_t)(esp_err_t result, void *ctx);
 
+/** Optional raw pointer sample, before the picker's own gesture routing.
+ *  Used by the composition root for diagnostics and scene-level fallbacks. */
+typedef void (*app_wifi_ui_pointer_cb_t)(int32_t x, int32_t y, bool pressed,
+                                         void *ctx);
+
 typedef struct {
     app_wifi_ui_cb_t on_event;
     void *event_ctx;
     /** Optional. Fires from the render task when the deferred bind settles. */
     app_wifi_ui_ready_cb_t on_ready;
     void *ready_ctx;
+    /** Optional. Fires from the render task for every mapped touch sample. */
+    app_wifi_ui_pointer_cb_t on_pointer;
+    void *pointer_ctx;
 } app_wifi_ui_config_t;
 
 /** Create the picker over an already-started GSP instance.

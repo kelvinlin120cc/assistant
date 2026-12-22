@@ -79,6 +79,13 @@ esp_err_t app_status_ui_set_chat_mic_active(app_status_ui_handle_t h, bool activ
  *  the accent colour, so a tap that started listening is visible immediately. */
 esp_err_t app_status_ui_set_mic_active(app_status_ui_handle_t h, bool active);
 
+/** Whether the home page's microphone and chat controls are usable.
+ *
+ *  Before Wi-Fi is configured and the device is bound to the xiaozhi platform
+ *  these two icons render greyed out; the gear stays active so the user can
+ *  reach configuration. */
+esp_err_t app_status_ui_set_home_ready(app_status_ui_handle_t h, bool ready);
+
 /** Show a slash over the microphone without ending the conversation.
  *
  *  Used when the user double-taps while speaking: the upstream stream pauses but

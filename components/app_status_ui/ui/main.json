@@ -81,14 +81,16 @@
                     {
                         "type":  "image",
                         "parent":  4,
-                        "name":  "ic_mic",
-                        "x":  0,
-                        "y":  0,
-                        "w":  96,
-                        "h":  96,
-                        "image":  "ic_mic_idle.png",
-                        "fit":  "stretch"
-                    },
+                         "name":  "ic_mic",
+                         "x":  0,
+                         "y":  0,
+                         "w":  96,
+                         "h":  96,
+                         "image":  "ic_mic_idle.png",
+                         "fit":  "stretch",
+                         "bind":  "mic_idle_visible",
+                         "bind_target":  "visible"
+                     },
                     {
                         "type":  "image",
                         "parent":  4,
@@ -644,14 +646,16 @@
                     {
                         "type":  "image",
                         "parent":  43,
-                        "name":  "ic_chat",
-                        "x":  26,
-                        "y":  26,
-                        "w":  44,
-                        "h":  44,
-                        "image":  "ic_chat.png",
-                        "fit":  "stretch"
-                    },
+                         "name":  "ic_chat",
+                         "x":  26,
+                         "y":  26,
+                         "w":  44,
+                         "h":  44,
+                         "image":  "ic_chat.png",
+                         "fit":  "stretch",
+                         "bind":  "chat_icon_visible",
+                         "bind_target":  "visible"
+                     },
                                         {
       "type": "container",
       "parent": -1,
@@ -960,16 +964,44 @@
                     {
                         "type":  "image",
                         "parent":  49,
-                        "name":  "chat_mic_mute",
-                        "x":  0,
-                        "y":  0,
-                        "w":  64,
-                        "h":  64,
-                        "image":  "ic_mic_mute.png",
-                        "fit":  "stretch",
-                        "hidden":  true,
-                        "bind":  "chat_mic_mute_visible",
-                        "bind_target":  "visible"
-                    }
-                ]
+                         "name":  "chat_mic_mute",
+                         "x":  0,
+                         "y":  0,
+                         "w":  64,
+                         "h":  64,
+                         "image":  "ic_mic_mute.png",
+                         "fit":  "stretch",
+                         "hidden":  true,
+                         "bind":  "chat_mic_mute_visible",
+                         "bind_target":  "visible"
+                     },
+                     {
+                         "type":  "image",
+                         "parent":  4,
+                         "name":  "ic_mic_disabled",
+                         "x":  0,
+                         "y":  0,
+                         "w":  96,
+                         "h":  96,
+                         "image":  "ic_mic_disabled.png",
+                         "fit":  "stretch",
+                         "hidden":  true,
+                         "bind":  "mic_disabled_visible",
+                         "bind_target":  "visible"
+                     },
+                     {
+                         "type":  "image",
+                         "parent":  43,
+                         "name":  "ic_chat_disabled",
+                         "x":  26,
+                         "y":  26,
+                         "w":  44,
+                         "h":  44,
+                         "image":  "ic_chat_disabled.png",
+                         "fit":  "stretch",
+                         "hidden":  true,
+                         "bind":  "chat_disabled_visible",
+                         "bind_target":  "visible"
+                     }
+                 ]
 }
