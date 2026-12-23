@@ -177,21 +177,15 @@ static volatile int s_mic_tap_count;
 #define APP_MIC_DOUBLE_TAP_MS 350
 static TickType_t s_mic_last_tap;
 
-/** An utterance with no recognised speech leaves the server in "thinking"
- *  without ever sending tts stop, so the microphone icon would stay active
- *  until the server's ~60 s session goodbye. Retry once, then deactivate. */
-#define APP_TURN_NO_REPLY_MS 6000
-#define APP_TURN_MAX_EMPTY_RETRIES 1
 /** Minimum peak PCM amplitude (of 32768) in a 2 s utterance for the server to
  *  be asked to run ASR. Below this the audio is room noise, which the cloud
  *  sometimes interprets as a filler word and answers with unsolicited TTS. */
 #define APP_UTTERANCE_MIN_PEAK 600
-/** Deterministic inactivity timeout for the active conversation, shorter than
- *  the server's idle goodbye so the icon does not stay lit on a dead session. */
-#define APP_CONVERSATION_IDLE_MS 45000
-static TickType_t s_turn_sent_tick;
+/** Auto-deactivate the microphone after 60 s with no voice conversation of any
+ *  kind (speech uplink or server traffic), so a slow cloud reply is never cut
+ *  off while an activated-but-unused microphone is freed after one minute. */
+#define APP_CONVERSATION_IDLE_MS 60000
 static TickType_t s_conversation_activity_tick;
-static int s_empty_turn_retries;
 static void note_server_activity(void);
 
 /** A microphone tap arrived before the channel was open: start the turn from
@@ -628,8 +622,6 @@ static void start_uplink_turn(void) {
 
 /** Start one turn: the microphone icon turns active and the uplink task runs. */
 static void start_conversation(void) {
-    s_empty_turn_retries = 0;
-    s_turn_sent_tick = 0;
     s_conversation_activity_tick = xTaskGetTickCount();
     if (s_conversation_active) {
         return;
@@ -658,11 +650,9 @@ static void start_conversation(void) {
     start_uplink_turn();
 }
 
-/** Any server traffic proves the session is alive: cancel the no-reply retry
- *  and extend the conversation inactivity deadline. */
+/** Any server traffic proves the session is alive and extends the idle timer. */
 static void note_server_activity(void) {
     s_conversation_activity_tick = xTaskGetTickCount();
-    s_empty_turn_retries = 0;
 }
 
 /** End the turn. @p interrupt also tells the server to drop the reply. */
@@ -670,8 +660,6 @@ static void stop_conversation(bool interrupt) {
     const bool was_active = s_conversation_active;
     s_conversation_active = false;
     s_mic_muted = false;
-    s_turn_sent_tick = 0;
-    s_empty_turn_retries = 0;
     sync_mic_icons();
     if (interrupt && was_active) {
         ESP_LOGI(TAG, "conversation interrupted by the microphone");
@@ -1102,29 +1090,14 @@ static void wifi_picker_task(void *arg) {
             }
             sync_mic_icons();
         }
-        /* Watchdog for the active microphone state: an empty utterance or a
-         * stalled server must not leave the icon lit forever. */
+        /* Auto-deactivate the microphone after one minute without any voice
+         * conversation (speech uplink or server traffic). */
         if (s_conversation_active) {
             const TickType_t now = xTaskGetTickCount();
             if ((TickType_t)(now - s_conversation_activity_tick) >=
                     pdMS_TO_TICKS(APP_CONVERSATION_IDLE_MS)) {
                 ESP_LOGI(TAG, "conversation idle; deactivating the microphone");
                 stop_conversation(false);
-            } else if (app_assistant_state_get() == APP_AS_THINKING &&
-                       s_turn_sent_tick != 0 &&
-                       (TickType_t)(now - s_turn_sent_tick) >=
-                           pdMS_TO_TICKS(APP_TURN_NO_REPLY_MS)) {
-                s_turn_sent_tick = 0;
-                if (s_empty_turn_retries < APP_TURN_MAX_EMPTY_RETRIES) {
-                    ++s_empty_turn_retries;
-                    ESP_LOGI(TAG, "no server reply; reopening the microphone");
-                    (void)app_xiaozhi_audio_abort();
-                    set_state(APP_AS_ONLINE_IDLE, "Ready");
-                    start_uplink_turn();
-                } else {
-                    ESP_LOGI(TAG, "no server reply after retry; deactivating");
-                    stop_conversation(false);
-                }
             }
         }
 #endif
@@ -1859,8 +1832,8 @@ static void audio_uplink_task(void *arg) {
     char line[40];
     snprintf(line, sizeof(line), "Sent %d frames", sent);
     ESP_LOGI(TAG, "utterance sent: %d frames peak=%u", sent, (unsigned)utterance_peak);
+    s_conversation_activity_tick = xTaskGetTickCount();
     set_state(APP_AS_THINKING, line);
-    s_turn_sent_tick = xTaskGetTickCount();
     s_uplink_running = false;
     vTaskDelete(NULL);
 }
