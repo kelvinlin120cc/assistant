@@ -131,7 +131,7 @@ static struct {
 #define APP_DIAG_AUTOTURN 0
 /** Temporary diagnostic: inject a logical BACK tap periodically to check
  *  GSP's input pipeline independently of the physical touch controller. */
-#define APP_DIAG_INJECT_BACK 1
+#define APP_TOUCH_POLL_MS 30
 /** Picker housekeeping period. Short so a CHANGE WIFI tap is serviced quickly;
  *  the AP snapshot itself is refreshed every APP_AP_REFRESH_TICKS of these. */
 #define APP_PICKER_TICK_MS 500
@@ -551,19 +551,17 @@ static void request_status_page(app_status_page_t page) {
     }
 }
 
-/** Raw pointer fallback for the settings BACK button. A scene switch after
- *  Wi-Fi provisioning can leave GSP's hit test stale until the next touch, so
- *  the framework CALL never arrives for the first BACK tap. The tap still
- *  reaches the pointer observer; setting the same flag the CALL handler uses
- *  makes that first tap work, and a duplicate CALL is harmless. */
+/** Observe the pointer samples GSP actually consumes. This separates a missed
+ *  hardware report from a missed GSP hit test when a button tap fails. */
 static void on_global_pointer(int32_t x, int32_t y, bool pressed, void *ctx) {
     (void)ctx;
-    if (!pressed && !application.wifi_picker_active &&
-            s_status_page_requested == APP_STATUS_PAGE_SETTINGS &&
-            x >= 24 && x <= 120 && y >= 20 && y <= 64) {
-        ESP_LOGI(TAG, "settings BACK pointer fallback %d,%d", (int)x, (int)y);
-        s_back_pending = true;
+    static bool pointer_down;
+    if (pressed == pointer_down) {
+        return;
     }
+    pointer_down = pressed;
+    ESP_LOGI(TAG, "GSP pointer %s %d,%d", pressed ? "down" : "up",
+             (int)x, (int)y);
 }
 
 /** Status-page action: reopen provisioning on a running device.
@@ -1184,6 +1182,7 @@ static void touch_bridge_task(void *arg)
     bool pressed_prev = false;
     uint16_t last_x = 0;
     uint16_t last_y = 0;
+    uint8_t release_misses = 0;
     while (true) {
         /* CST9220 caches its report in tp->data; read_data performs the I2C
          * transfer and get_data only exposes those cached coordinates. */
@@ -1194,20 +1193,49 @@ static void touch_bridge_task(void *arg)
             point_cnt = 0;
         }
         const bool pressed = (err == ESP_OK && point_cnt > 0);
-        const uint16_t x = pressed ? data[0].x : 0;
-        const uint16_t y = pressed ? data[0].y : 0;
-        if (pressed != pressed_prev) {
-            pressed_prev = pressed;
-            ESP_LOGI(TAG, "touch bridge %s %u,%u", pressed ? "press" : "release",
-                     (unsigned)x, (unsigned)y);
-            (void)esp_gsp_inject_touch(application.ui, (int16_t)x, (int16_t)y, pressed);
-            on_global_pointer((int32_t)x, (int32_t)y, pressed, NULL);
-        } else if (pressed && (x != last_x || y != last_y)) {
-            (void)esp_gsp_inject_touch(application.ui, (int16_t)x, (int16_t)y, true);
+        if (pressed) {
+            release_misses = 0;
+            const uint16_t x = data[0].x;
+            const uint16_t y = data[0].y;
+            if (!pressed_prev) {
+                pressed_prev = true;
+                ESP_LOGI(TAG, "touch bridge press %u,%u", (unsigned)x, (unsigned)y);
+                /* Raw fallback for the settings BACK button: a scene switch
+                 * can leave GSP's hit test stale for one tap. Setting the same
+                 * flag the CALL handler uses is idempotent. */
+                if (!application.wifi_picker_active &&
+                        s_status_page_requested == APP_STATUS_PAGE_SETTINGS &&
+                        x >= 24 && x <= 120 && y >= 20 && y <= 64) {
+                    ESP_LOGI(TAG, "settings BACK pointer fallback %u,%u",
+                             (unsigned)x, (unsigned)y);
+                    s_back_pending = true;
+                }
+            }
+            if (x != last_x || y != last_y) {
+                last_x = x;
+                last_y = y;
+                esp_err_t inject_err = esp_gsp_inject_touch(
+                                           application.ui, (int16_t)x, (int16_t)y, true);
+                if (inject_err != ESP_GSP_OK) {
+                    ESP_LOGW(TAG, "touch bridge inject down failed: %d", (int)inject_err);
+                }
+            }
+        } else if (pressed_prev) {
+            /* The controller can emit one empty report while a finger is still
+             * down. Confirm the release before ending the logical tap. */
+            if (++release_misses < 2) {
+                vTaskDelay(pdMS_TO_TICKS(APP_TOUCH_POLL_MS));
+                continue;
+            }
+            pressed_prev = false;
+            ESP_LOGI(TAG, "touch bridge release %u,%u", (unsigned)last_x, (unsigned)last_y);
+            esp_err_t inject_err = esp_gsp_inject_touch(
+                                       application.ui, (int16_t)last_x, (int16_t)last_y, false);
+            if (inject_err != ESP_GSP_OK) {
+                ESP_LOGW(TAG, "touch bridge inject up failed: %d", (int)inject_err);
+            }
         }
-        last_x = x;
-        last_y = y;
-        vTaskDelay(pdMS_TO_TICKS(30));
+        vTaskDelay(pdMS_TO_TICKS(APP_TOUCH_POLL_MS));
     }
 }
 
