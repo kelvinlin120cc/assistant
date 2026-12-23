@@ -125,12 +125,6 @@ static struct {
 #define APP_AUDIO_PROBE 0
 #define APP_AUDIO_ENABLE 1
 #define APP_AUDIO_UPLINK_AUTOSTART 0
-/** Diagnostic: start one microphone turn automatically after boot. Keep this
- *  disabled in release firmware; it exists only to capture one server reply
- *  without requiring a physical touch during debugging. */
-#define APP_DIAG_AUTOTURN 0
-/** Temporary diagnostic: inject a logical BACK tap periodically to check
- *  GSP's input pipeline independently of the physical touch controller. */
 #define APP_TOUCH_POLL_MS 30
 /** Picker housekeeping period. Short so a CHANGE WIFI tap is serviced quickly;
  *  the AP snapshot itself is refreshed every APP_AP_REFRESH_TICKS of these. */
@@ -209,12 +203,6 @@ static volatile bool s_sync_card_pending;
 static volatile bool s_status_page_pending;
 static app_status_page_t s_status_page_requested = APP_STATUS_PAGE_HOME;
 static volatile bool s_status_scene_settled;
-
-#if APP_DIAG_AUTOTURN
-/** The start turn has to be deferred until the transport and picker tasks are
- *  running; one-shot flag consumed by wifi_picker_task(). */
-static volatile bool s_diag_autoturn_pending;
-#endif
 
 /** Set once the first frame has run and the opening page has been applied. */
 static bool s_ui_page_ready;
@@ -551,19 +539,6 @@ static void request_status_page(app_status_page_t page) {
     }
 }
 
-/** Observe the pointer samples GSP actually consumes. This separates a missed
- *  hardware report from a missed GSP hit test when a button tap fails. */
-static void on_global_pointer(int32_t x, int32_t y, bool pressed, void *ctx) {
-    (void)ctx;
-    static bool pointer_down;
-    if (pressed == pointer_down) {
-        return;
-    }
-    pointer_down = pressed;
-    ESP_LOGI(TAG, "GSP pointer %s %d,%d", pressed ? "down" : "up",
-             (int)x, (int)y);
-}
-
 /** Status-page action: reopen provisioning on a running device.
  *
  *  The list is served by a station-mode scan, so opening it does not touch the
@@ -868,8 +843,6 @@ static void show_wifi_scene(void) {
             .event_ctx = NULL,
             .on_ready = on_wifi_picker_ready,
             .ready_ctx = NULL,
-            .on_pointer = on_global_pointer,
-            .pointer_ctx = NULL,
         };
         // create() only registers the scene listener now; it does NOT bind. The
         // bind runs from ESP_GSP_EVENT_SCENE_CHANGED once the scene is really
@@ -1099,22 +1072,6 @@ static void wifi_picker_task(void *arg) {
             }
             sync_mic_icons();
         }
-#if APP_DIAG_AUTOTURN
-        if (s_diag_autoturn_pending && app_xiaozhi_audio_is_open()) {
-            s_diag_autoturn_pending = false;
-            ESP_LOGI(TAG, "diagnostic autoturn: starting one conversation");
-            /* Start on the chat page so the reply text is on screen when the
-             * server sends it. This is diagnostic-only and is removed after the
-             * raw reply has been captured. */
-            if (application.status_ui != NULL) {
-                app_chat_log_clear();
-                s_chat_visible = true;
-                (void)app_status_ui_set_chat_messages(application.status_ui);
-                request_status_page(APP_STATUS_PAGE_CHAT);
-            }
-            handle_mic_single();
-        }
-#endif
 #endif
         if (s_picker_back_pending) {
             s_picker_back_pending = false;
@@ -1199,15 +1156,12 @@ static void touch_bridge_task(void *arg)
             const uint16_t y = data[0].y;
             if (!pressed_prev) {
                 pressed_prev = true;
-                ESP_LOGI(TAG, "touch bridge press %u,%u", (unsigned)x, (unsigned)y);
                 /* Raw fallback for the settings BACK button: a scene switch
                  * can leave GSP's hit test stale for one tap. Setting the same
                  * flag the CALL handler uses is idempotent. */
                 if (!application.wifi_picker_active &&
                         s_status_page_requested == APP_STATUS_PAGE_SETTINGS &&
                         x >= 24 && x <= 120 && y >= 20 && y <= 64) {
-                    ESP_LOGI(TAG, "settings BACK pointer fallback %u,%u",
-                             (unsigned)x, (unsigned)y);
                     s_back_pending = true;
                 }
             }
@@ -1228,7 +1182,6 @@ static void touch_bridge_task(void *arg)
                 continue;
             }
             pressed_prev = false;
-            ESP_LOGI(TAG, "touch bridge release %u,%u", (unsigned)last_x, (unsigned)last_y);
             esp_err_t inject_err = esp_gsp_inject_touch(
                                        application.ui, (int16_t)last_x, (int16_t)last_y, false);
             if (inject_err != ESP_GSP_OK) {
@@ -2062,7 +2015,4 @@ void app_main(void) {
 
     xTaskCreate(wifi_picker_task, "wifi_picker", 4096, NULL, 3, NULL);
     xTaskCreate(assistant_task, "assistant", 8192, NULL, 5, NULL);
-#if APP_DIAG_AUTOTURN
-    s_diag_autoturn_pending = true;
-#endif
 }
