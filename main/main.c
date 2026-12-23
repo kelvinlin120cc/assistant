@@ -177,6 +177,23 @@ static volatile int s_mic_tap_count;
 #define APP_MIC_DOUBLE_TAP_MS 350
 static TickType_t s_mic_last_tap;
 
+/** An utterance with no recognised speech leaves the server in "thinking"
+ *  without ever sending tts stop, so the microphone icon would stay active
+ *  until the server's ~60 s session goodbye. Retry once, then deactivate. */
+#define APP_TURN_NO_REPLY_MS 6000
+#define APP_TURN_MAX_EMPTY_RETRIES 1
+/** Minimum peak PCM amplitude (of 32768) in a 2 s utterance for the server to
+ *  be asked to run ASR. Below this the audio is room noise, which the cloud
+ *  sometimes interprets as a filler word and answers with unsolicited TTS. */
+#define APP_UTTERANCE_MIN_PEAK 600
+/** Deterministic inactivity timeout for the active conversation, shorter than
+ *  the server's idle goodbye so the icon does not stay lit on a dead session. */
+#define APP_CONVERSATION_IDLE_MS 45000
+static TickType_t s_turn_sent_tick;
+static TickType_t s_conversation_activity_tick;
+static int s_empty_turn_retries;
+static void note_server_activity(void);
+
 /** A microphone tap arrived before the channel was open: start the turn from
  *  the channel-open event instead of dropping the request. */
 static volatile bool s_start_on_channel_open;
@@ -611,6 +628,9 @@ static void start_uplink_turn(void) {
 
 /** Start one turn: the microphone icon turns active and the uplink task runs. */
 static void start_conversation(void) {
+    s_empty_turn_retries = 0;
+    s_turn_sent_tick = 0;
+    s_conversation_activity_tick = xTaskGetTickCount();
     if (s_conversation_active) {
         return;
     }
@@ -638,11 +658,20 @@ static void start_conversation(void) {
     start_uplink_turn();
 }
 
+/** Any server traffic proves the session is alive: cancel the no-reply retry
+ *  and extend the conversation inactivity deadline. */
+static void note_server_activity(void) {
+    s_conversation_activity_tick = xTaskGetTickCount();
+    s_empty_turn_retries = 0;
+}
+
 /** End the turn. @p interrupt also tells the server to drop the reply. */
 static void stop_conversation(bool interrupt) {
     const bool was_active = s_conversation_active;
     s_conversation_active = false;
     s_mic_muted = false;
+    s_turn_sent_tick = 0;
+    s_empty_turn_retries = 0;
     sync_mic_icons();
     if (interrupt && was_active) {
         ESP_LOGI(TAG, "conversation interrupted by the microphone");
@@ -1073,6 +1102,31 @@ static void wifi_picker_task(void *arg) {
             }
             sync_mic_icons();
         }
+        /* Watchdog for the active microphone state: an empty utterance or a
+         * stalled server must not leave the icon lit forever. */
+        if (s_conversation_active) {
+            const TickType_t now = xTaskGetTickCount();
+            if ((TickType_t)(now - s_conversation_activity_tick) >=
+                    pdMS_TO_TICKS(APP_CONVERSATION_IDLE_MS)) {
+                ESP_LOGI(TAG, "conversation idle; deactivating the microphone");
+                stop_conversation(false);
+            } else if (app_assistant_state_get() == APP_AS_THINKING &&
+                       s_turn_sent_tick != 0 &&
+                       (TickType_t)(now - s_turn_sent_tick) >=
+                           pdMS_TO_TICKS(APP_TURN_NO_REPLY_MS)) {
+                s_turn_sent_tick = 0;
+                if (s_empty_turn_retries < APP_TURN_MAX_EMPTY_RETRIES) {
+                    ++s_empty_turn_retries;
+                    ESP_LOGI(TAG, "no server reply; reopening the microphone");
+                    (void)app_xiaozhi_audio_abort();
+                    set_state(APP_AS_ONLINE_IDLE, "Ready");
+                    start_uplink_turn();
+                } else {
+                    ESP_LOGI(TAG, "no server reply after retry; deactivating");
+                    stop_conversation(false);
+                }
+            }
+        }
 #endif
         if (s_picker_back_pending) {
             s_picker_back_pending = false;
@@ -1416,6 +1470,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             set_status("MQTT reconnecting");
             break;
         case APP_XZ_EVT_WS_TEXT: {
+            note_server_activity();
             /* The server's ordinary text frames (hello, stt, tts ...) carry no
              * activation information. A previous version treated any of them as
              * "code fetch failed", which overwrote the correct state as soon as
@@ -1431,6 +1486,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             break;
         }
         case APP_XZ_EVT_CHANNEL_OPEN: {
+            note_server_activity();
             /* The server chose the audio rate; the codec must follow it rather
              * than the 16 kHz the hello requested. */
             const uint32_t rate = app_xiaozhi_audio_sample_rate();
@@ -1505,6 +1561,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             break;
 #if APP_AUDIO_ENABLE
         case APP_XZ_EVT_TTS_STOP:
+            note_server_activity();
             /* The server stopped generating; buffered speech still has to be
              * played. The playback task completes the turn once its queue is
              * empty and the trailing-packet grace has elapsed. A STOP that
@@ -1516,6 +1573,7 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             break;
 #endif
         case APP_XZ_EVT_WS_AUDIO: {
+            note_server_activity();
             /* Decrypted Opus frame from the transport: hand it to the playback
              * task instead of decoding inside the receive callback. */
             ++s_audio_frames_rx;
@@ -1697,6 +1755,7 @@ static void audio_playback_task(void *arg) {
         } else {
             ++played;
             if ((played % PLAYBACK_STATS_EVERY) == 0) {
+                s_conversation_activity_tick = xTaskGetTickCount();
                 app_audio_bridge_stats_t stats;
                 if (app_audio_bridge_get_stats(&stats) == ESP_OK) {
                     ESP_LOGI(TAG,
@@ -1737,6 +1796,7 @@ static void audio_uplink_task(void *arg) {
         return;
     }
     int sent = 0;
+    uint16_t utterance_peak = 0;
     for (int i = 0; i < APP_UPLINK_FRAMES; ++i) {
         /* The microphone icon is also the stop button: when the user taps it
          * mid-turn this flag drops and the loop unwinds without sending a
@@ -1762,6 +1822,10 @@ static void audio_uplink_task(void *arg) {
                      (unsigned)len);
         }
         if (cap == ESP_OK) {
+            const uint16_t peak = app_audio_bridge_capture_peak();
+            if (peak > utterance_peak) {
+                utterance_peak = peak;
+            }
             const int sent_bytes = app_xiaozhi_audio_send(frame, len);
             if (trace) {
                 ESP_LOGI(TAG, "uplink %d: send=%d", i, sent_bytes);
@@ -1779,11 +1843,24 @@ static void audio_uplink_task(void *arg) {
         vTaskDelete(NULL);
         return;
     }
+    /* Room noise alone is occasionally transcribed by the server as a filler
+     * word ("嗯"), making the assistant reply when nobody spoke. A near-silent
+     * 2 s window is aborted locally instead of triggering ASR/TTS. */
+    if (sent > 0 && utterance_peak < APP_UTTERANCE_MIN_PEAK) {
+        ESP_LOGI(TAG, "silent utterance (peak=%u, frames=%d); aborting without ASR",
+                 (unsigned)utterance_peak, sent);
+        (void)app_xiaozhi_audio_abort();
+        s_uplink_running = false;
+        stop_conversation(false);
+        vTaskDelete(NULL);
+        return;
+    }
     (void)app_xiaozhi_audio_listen_stop();
     char line[40];
     snprintf(line, sizeof(line), "Sent %d frames", sent);
-    ESP_LOGI(TAG, "utterance sent: %d frames", sent);
+    ESP_LOGI(TAG, "utterance sent: %d frames peak=%u", sent, (unsigned)utterance_peak);
     set_state(APP_AS_THINKING, line);
+    s_turn_sent_tick = xTaskGetTickCount();
     s_uplink_running = false;
     vTaskDelete(NULL);
 }

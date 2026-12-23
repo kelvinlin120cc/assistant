@@ -80,6 +80,8 @@ typedef struct {
     /** Counts microphone read failures so the loopback can report them
      *  periodically instead of on every 5 ms iteration. */
     uint32_t read_failures;
+    /** Peak absolute PCM amplitude of the most recent captured frame. */
+    uint16_t last_capture_peak;
     /** Downlink frames decoded since init; used to bound the diagnostics. */
     uint32_t play_frames;
     /** Opus sample rate of the microphone -> uplink path. */
@@ -299,6 +301,17 @@ esp_err_t app_audio_bridge_capture_opus(uint8_t *out, size_t capacity, size_t *o
         return ESP_FAIL;
     }
 
+    uint16_t peak = 0;
+    const int16_t *pcm = (const int16_t *)s_bridge.mono16k;
+    for (uint32_t i = 0; i < out_samples; ++i) {
+        const int32_t v = pcm[i];
+        const uint16_t a = (uint16_t)(v < 0 ? -v : v);
+        if (a > peak) {
+            peak = a;
+        }
+    }
+    s_bridge.last_capture_peak = peak;
+
     /* 4) Opus encode. */
     esp_audio_enc_in_frame_t in_frame = {
         .buffer = s_bridge.mono16k,
@@ -333,6 +346,10 @@ esp_err_t app_audio_bridge_capture_opus(uint8_t *out, size_t capacity, size_t *o
     ESP_LOGD(TAG, "capture %u bytes in %lldus", (unsigned)produced,
              (long long)(esp_timer_get_time() - t0));
     return ESP_OK;
+}
+
+uint16_t app_audio_bridge_capture_peak(void) {
+    return s_bridge.last_capture_peak;
 }
 
 /** Downlink path: Opus -> mono -> hardware rate -> stereo -> speaker. */

@@ -41,6 +41,10 @@ esp_err_t app_audio_bridge_init(uint32_t encode_rate, uint32_t play_rate);
  *  Blocking; call from a task. @p out_len receives the encoded size. */
 esp_err_t app_audio_bridge_capture_opus(uint8_t *out, size_t capacity, size_t *out_len);
 
+/** Peak absolute PCM amplitude (0..32768) of the last captured frame.
+ *  Used to suppress silent utterances before the server runs ASR on them. */
+uint16_t app_audio_bridge_capture_peak(void);
+
 /** Decode and play one Opus frame: Opus -> mono -> hardware rate -> stereo.
  *  Blocking (~one frame); call from a task, never from a GSP callback. */
 esp_err_t app_audio_bridge_play_opus(const uint8_t *data, size_t len);
