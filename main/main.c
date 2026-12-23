@@ -327,6 +327,7 @@ static void breadcrumb_report(void) {
 }
 
 static QueueHandle_t s_play_queue;
+static TaskHandle_t s_playback_task;
 static void audio_playback_task(void *arg);
 static void audio_uplink_task(void *arg);
 
@@ -1456,17 +1457,19 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 #if APP_AUDIO_ENABLE
             if (s_play_queue != NULL) {
-                /* The codec was proven on the channel-open path before: the
-                 * probe matrix encodes every configuration on a 32 KiB task.
-                 * Do NOT encode on this task - it is the MQTT task, whose stack
-                 * is far too small for run_prefilter's dynamic allocation, and
-                 * the earlier self-test call here overflowed it. */
-                if (xTaskCreatePinnedToCoreWithCaps(audio_playback_task, "audio_play",
-                                            APP_AUDIO_TASK_STACK, NULL,
-                                            APP_AUDIO_TASK_PRIO, NULL,
-                                            APP_AUDIO_CORE,
-                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-                    ESP_LOGE(TAG, "audio_play task creation failed");
+                /* One playback consumer owns the shared I2S TX channel for the
+                 * whole app lifetime. Recreating it on every channel open left
+                 * several tasks draining the same queue and writing the same
+                 * codec concurrently, which stalled i2s_channel_write() for a
+                 * full second and produced audible dropouts. */
+                if (s_playback_task == NULL) {
+                    if (xTaskCreatePinnedToCoreWithCaps(audio_playback_task, "audio_play",
+                                                APP_AUDIO_TASK_STACK, NULL,
+                                                APP_AUDIO_TASK_PRIO, &s_playback_task,
+                                                APP_AUDIO_CORE,
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+                        ESP_LOGE(TAG, "audio_play task creation failed");
+                    }
                 }
 #if APP_AUDIO_UPLINK_AUTOSTART
                 if (xTaskCreatePinnedToCoreWithCaps(audio_uplink_task, "audio_up",
