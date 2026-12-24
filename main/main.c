@@ -709,12 +709,52 @@ static void request_audio_channel_reopen(void) {
     set_state(APP_AS_WIFI_READY, "Reconnecting...");
 }
 
-/** The microphone icon is a toggle: start a turn, or stop the running one. */
+/** Interrupt the reply and listen again in the same turn: a single tap while
+ *  the assistant is thinking or speaking means "stop talking, let me speak",
+ *  not "end the conversation". The microphone stays active. */
+static void interrupt_and_listen(void) {
+    if (!s_conversation_active) {
+        return;
+    }
+    s_mic_muted = false;
+    sync_mic_icons();
+    ESP_LOGI(TAG, "reply interrupted by the microphone; listening again");
+    (void)app_xiaozhi_audio_abort();
+    s_playback_drop = true;
+    s_tts_stream_ended = false;
+    if (s_play_queue != NULL) {
+        audio_frame_t *pending = NULL;
+        while (xQueueReceive(s_play_queue, &pending, 0) == pdTRUE) {
+            heap_caps_free(pending);
+        }
+    }
+    if (s_uplink_running) {
+        /* The previous capture task is still unwinding; it will not restart
+         * itself, so ask the picker task to try again on its next pass. */
+        s_reopen_uplink_pending = true;
+        return;
+    }
+    if (!app_xiaozhi_audio_is_open()) {
+        request_audio_channel_reopen();
+        return;
+    }
+    start_uplink_turn();
+}
+
+/** The microphone icon: start a turn; while listening, end the conversation;
+ *  while the reply is pending or playing, abort it and listen again at once. */
 static void handle_mic_single(void) {
-    if (s_conversation_active) {
+    if (!s_conversation_active) {
+        start_conversation();
+        return;
+    }
+    /* While the microphone is listening, a tap still ends the conversation.
+     * While the reply is being prepared or played, a tap aborts it and starts
+     * listening again at once, keeping the microphone active. */
+    if (s_uplink_running || s_mic_muted) {
         stop_conversation(true);
     } else {
-        start_conversation();
+        interrupt_and_listen();
     }
 }
 
@@ -1944,6 +1984,10 @@ static void audio_uplink_task(void *arg) {
         return;
     }
     (void)app_xiaozhi_audio_listen_stop();
+    /* A new turn may follow an interrupted reply: accept its audio again.
+     * Frames from the aborted reply that arrive before this point were
+     * dropped while s_playback_drop was set. */
+    s_playback_drop = false;
     char line[40];
     snprintf(line, sizeof(line), "Sent %d frames", sent);
     ESP_LOGI(TAG, "utterance sent: %d frames peak=%u", sent, (unsigned)utterance_peak);
