@@ -84,7 +84,7 @@ static bool hex_decode_16(const char *hex, uint8_t out[16]) {
  *  Only valid after the MCP handshake: on this transport the server answers a
  *  websocket-style hello (or any other non-MCP message) with {"type":"goodbye"}
  *  and drops the session. The hello must be version 3 with transport "udp". */
-static void open_audio_channel(void) {
+static bool open_audio_channel(void) {
     xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
     char hello[256];
     snprintf(hello, sizeof(hello),
@@ -97,9 +97,10 @@ static void open_audio_channel(void) {
     if (publish_json(hello) < 0) {
         ctx->awaiting_hello = false;
         ESP_LOGE(TAG, "audio channel hello publish failed");
-        return;
+        return false;
     }
     ESP_LOGI(TAG, "audio channel hello sent (version 3, transport udp)");
+    return true;
 }
 
 /** Handle the server hello: it carries the session id and the UDP endpoint. */
@@ -204,7 +205,7 @@ static void handle_mcp_message(cJSON *root) {
         publish_json(reply);
         ESP_LOGI(TAG, "answered mcp tools/list (id=%d, no tools)", rid);
         /* Handshake complete: now the audio channel hello is accepted. */
-        open_audio_channel();
+        (void)open_audio_channel();
     } else {
         ESP_LOGI(TAG, "mcp notification/other: %s", name);
     }
@@ -281,12 +282,28 @@ void xiaozhi_mqtt_event_handler(void *handler_arg, esp_event_base_t base,
             const int msg_id =
                 esp_mqtt_client_subscribe(ctx->mqtt, topic, XIAOZHI_MQTT_SUBSCRIBE_QOS);
             ESP_LOGI(TAG, "subscribe %s -> msg_id=%d", topic, msg_id);
+            xiaozhi_emit(APP_XZ_EVT_MQTT_CONNECTED, NULL, 0);
             break;
         }
-        case MQTT_EVENT_DISCONNECTED:
+        case MQTT_EVENT_DISCONNECTED: {
             ESP_LOGW(TAG, "mqtt disconnected");
+            /* The event group bit used to survive a drop, so callers believed
+             * the broker was still up and published into a dead client. */
+            if (ctx->mqtt_events != NULL) {
+                xEventGroupClearBits(ctx->mqtt_events, XIAOZHI_MQTT_CONNECTED_BIT);
+            }
             xiaozhi_emit(APP_XZ_EVT_MQTT_DISCONNECTED, NULL, 0);
+            /* The UDP audio session belonged to the dead MQTT session. Leaving
+             * it open made a stale channel look usable after a network change. */
+            const bool had_channel = xiaozhi_udp_is_open();
+            ctx->awaiting_hello = false;
+            ctx->session_id[0] = '\0';
+            if (had_channel) {
+                xiaozhi_udp_close();
+                xiaozhi_emit(APP_XZ_EVT_CHANNEL_CLOSED, NULL, 0);
+            }
             break;
+        }
         case MQTT_EVENT_DATA:
             if (ev->data == NULL || ev->data_len <= 0) {
                 break;
@@ -360,6 +377,12 @@ esp_err_t app_xiaozhi_mqtt_connect(const app_xiaozhi_ota_t *ota) {
     if (ctx->mqtt_events != NULL) {
         xEventGroupClearBits(ctx->mqtt_events, XIAOZHI_MQTT_CONNECTED_BIT);
     }
+    /* Publish topic for everything the device sends. Set it before the client
+     * starts: the server may send the MCP initialize immediately after the
+     * subscription, and the reply built in the event handler needs the topic
+     * already populated. */
+    snprintf(ctx->mqtt_publish_topic, sizeof(ctx->mqtt_publish_topic), "%s",
+             ota->mqtt.publish_topic[0] ? ota->mqtt.publish_topic : "device-server");
 
     esp_err_t err = esp_mqtt_client_start(ctx->mqtt);
     if (err != ESP_OK) {
@@ -370,7 +393,7 @@ esp_err_t app_xiaozhi_mqtt_connect(const app_xiaozhi_ota_t *ota) {
 
     if (ctx->mqtt_events != NULL) {
         const EventBits_t bits = xEventGroupWaitBits(
-            ctx->mqtt_events, XIAOZHI_MQTT_CONNECTED_BIT, pdTRUE, pdFALSE,
+            ctx->mqtt_events, XIAOZHI_MQTT_CONNECTED_BIT, pdFALSE, pdFALSE,
             pdMS_TO_TICKS(XIAOZHI_MQTT_CONNECT_TIMEOUT_MS));
         if ((bits & XIAOZHI_MQTT_CONNECTED_BIT) == 0) {
             ESP_LOGE(TAG, "mqtt not connected within %d ms",
@@ -379,18 +402,12 @@ esp_err_t app_xiaozhi_mqtt_connect(const app_xiaozhi_ota_t *ota) {
         }
     }
 
-    /* Publish topic for everything the device sends. It is copied into the
-     * context now so replies from the event handler do not need the OTA struct. */
-    snprintf(ctx->mqtt_publish_topic, sizeof(ctx->mqtt_publish_topic), "%s",
-             ota->mqtt.publish_topic[0] ? ota->mqtt.publish_topic : "device-server");
-
     /* No websocket-style hello here. The MQTT session is opened by the server:
      * it sends the MCP initialize request immediately after the subscription.
      * Sending {"type":"hello"} on this transport makes the server drop the
      * connection (verified on the device and from a PC client); the MCP reply
      * in handle_mcp_message() is what keeps the session alive. */
 
-    xiaozhi_emit(APP_XZ_EVT_MQTT_CONNECTED, NULL, 0);
     return ESP_OK;
 }
 
@@ -408,6 +425,11 @@ bool app_xiaozhi_mqtt_is_connected(void) {
 
 void app_xiaozhi_mqtt_close(void) {
     xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
+    if (ctx->mqtt_events != NULL) {
+        xEventGroupClearBits(ctx->mqtt_events, XIAOZHI_MQTT_CONNECTED_BIT);
+    }
+    ctx->awaiting_hello = false;
+    ctx->session_id[0] = '\0';
     xSemaphoreTake(ctx->ws_mutex, portMAX_DELAY);
     if (ctx->mqtt != NULL) {
         esp_mqtt_client_stop(ctx->mqtt);
@@ -436,7 +458,8 @@ bool app_xiaozhi_audio_is_open(void) {
  *  server answers a message without it with {"type":"goodbye"} (verified). */
 static esp_err_t send_session_command(const char *type, const char *state) {
     xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
-    if (!xiaozhi_udp_is_open() || ctx->session_id[0] == '\0') {
+    if (!app_xiaozhi_mqtt_is_connected() || !xiaozhi_udp_is_open() ||
+            ctx->session_id[0] == '\0') {
         return ESP_ERR_INVALID_STATE;
     }
     char msg[192];
@@ -470,17 +493,30 @@ int app_xiaozhi_audio_open_channel(void) {
      * one. Without this the microphone would be dead after the first idle
      * timeout until the device rebooted. */
     xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
-    if (ctx->mqtt == NULL) {
+    if (ctx->mqtt == NULL || !app_xiaozhi_mqtt_is_connected()) {
         return -1;
     }
     if (xiaozhi_udp_is_open()) {
         return 0;
     }
-    open_audio_channel();
-    return 0;
+    return open_audio_channel() ? 0 : -1;
 }
 
 esp_err_t app_xiaozhi_audio_abort(void) {
     /* "abort" carries no state field; the reference protocol sends it bare. */
     return send_session_command("abort", NULL);
+}
+
+void app_xiaozhi_reset_session(void) {
+    /* Called after the device joins a different network. The MQTT client keeps
+     * its own auto-reconnect state, so the broker bit is left to the MQTT
+     * events; only the audio session is invalidated here. */
+    xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
+    const bool had_channel = xiaozhi_udp_is_open();
+    ctx->awaiting_hello = false;
+    ctx->session_id[0] = '\0';
+    if (had_channel) {
+        xiaozhi_udp_close();
+        xiaozhi_emit(APP_XZ_EVT_CHANNEL_CLOSED, NULL, 0);
+    }
 }

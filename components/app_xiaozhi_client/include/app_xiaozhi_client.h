@@ -144,6 +144,13 @@ bool app_xiaozhi_mqtt_is_connected(void);
 /** Stop and destroy the MQTT client. Idempotent. */
 void app_xiaozhi_mqtt_close(void);
 
+/** Drop the current audio session after a network change.
+ *
+ *  Closes the UDP channel (if any) and clears the session id, emitting
+ *  CHANNEL_CLOSED. The MQTT client and its auto-reconnect state are left
+ *  untouched; the next microphone tap sends a fresh hello. */
+void app_xiaozhi_reset_session(void);
+
 /** Send one Opus frame on the audio channel. Returns the frame size or -1. */
 int app_xiaozhi_audio_send(const uint8_t *opus, size_t len);
 

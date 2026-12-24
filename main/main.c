@@ -605,6 +605,10 @@ static void start_uplink_turn(void) {
     if (!s_conversation_active || s_mic_muted || s_uplink_running) {
         return;
     }
+    if (!app_xiaozhi_mqtt_is_connected()) {
+        set_state(APP_AS_WIFI_READY, "Reconnecting...");
+        return;
+    }
     if (!app_xiaozhi_audio_is_open()) {
         set_state(APP_AS_WIFI_READY, "Connecting...");
         return;
@@ -627,6 +631,14 @@ static void start_conversation(void) {
     }
     if (!home_is_ready()) {
         ESP_LOGI(TAG, "microphone tapped before Wi-Fi and activation are ready");
+        return;
+    }
+    if (!app_xiaozhi_mqtt_is_connected()) {
+        /* The icon must not turn active while the broker is unreachable: a
+         * listen-start publish would fail and the old code left the orange
+         * microphone on with no live session behind it. */
+        ESP_LOGW(TAG, "microphone tapped while the broker is disconnected");
+        set_state(APP_AS_ERROR, "No connection");
         return;
     }
     s_mic_muted = false;
@@ -689,6 +701,10 @@ static void request_audio_channel_reopen(void) {
     s_playback_drop = true;
     s_tts_stream_ended = false;
     s_reopen_uplink_pending = true;
+    if (!app_xiaozhi_mqtt_is_connected()) {
+        set_state(APP_AS_WIFI_READY, "Reconnecting...");
+        return;
+    }
     (void)app_xiaozhi_audio_open_channel();
     set_state(APP_AS_WIFI_READY, "Reconnecting...");
 }
@@ -1103,7 +1119,8 @@ static void wifi_picker_task(void *arg) {
         /* Keep an activated microphone in a live bidirectional session: the
          * server may end an idle channel with goodbye, and the previous uplink
          * task may still be unwinding when the new channel arrives. */
-        if (s_conversation_active && !app_xiaozhi_audio_is_open() &&
+        if (s_conversation_active && app_xiaozhi_mqtt_is_connected() &&
+                !app_xiaozhi_audio_is_open() &&
                 (TickType_t)(xTaskGetTickCount() - s_last_channel_reopen_tick) >=
                     pdMS_TO_TICKS(5000)) {
             request_audio_channel_reopen();
@@ -1397,6 +1414,17 @@ static void poll_connect_results(void) {
          * instead, exactly as the user asked. */
         if (was_reprovisioning) {
             ESP_LOGI(TAG, "network changed on a running device; back to settings");
+#if APP_AUDIO_ENABLE
+            /* The old session belonged to the previous network: end any turn
+             * and drop the stale UDP channel instead of letting the next
+             * microphone tap reuse it. */
+            if (s_conversation_active) {
+                stop_conversation(false);
+            }
+            s_start_on_channel_open = false;
+            s_reopen_uplink_pending = false;
+#endif
+            app_xiaozhi_reset_session();
         }
         if (application.wifi_picker_active) {
             show_status_scene();
@@ -1488,6 +1516,16 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             set_state(APP_AS_ONLINE_IDLE, "Broker connected");
             break;
         case APP_XZ_EVT_MQTT_DISCONNECTED:
+#if APP_AUDIO_ENABLE
+            /* The broker is gone, so the turn cannot continue: deactivate the
+             * microphone and drop any pending start. The old code only updated
+             * the status line, leaving the icon active on a dead session. */
+            s_start_on_channel_open = false;
+            s_reopen_uplink_pending = false;
+            if (s_conversation_active) {
+                stop_conversation(false);
+            }
+#endif
             set_status("MQTT reconnecting");
             break;
         case APP_XZ_EVT_WS_TEXT: {
@@ -1574,6 +1612,11 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             break;
         }
         case APP_XZ_EVT_CHANNEL_CLOSED:
+            if (!app_xiaozhi_mqtt_is_connected()) {
+                /* The channel went away with the broker; don't reopen it. */
+                set_status("MQTT reconnecting");
+                break;
+            }
             set_status("Channel closed");
 #if APP_AUDIO_ENABLE
             /* The server ended an idle audio channel. While the microphone is
@@ -1804,8 +1847,12 @@ static void audio_uplink_task(void *arg) {
      * write disables the caches, which asserts on a PSRAM-stacked task. The
      * trace logs below are UART-only and stay. */
     if (app_xiaozhi_audio_listen_start() != ESP_OK) {
-        set_state(APP_AS_ERROR, "Listen start failed");
+        ESP_LOGW(TAG, "listen start failed; deactivating the microphone");
         s_uplink_running = false;
+        if (s_conversation_active) {
+            stop_conversation(false);
+        }
+        set_state(APP_AS_ERROR, "Listen start failed");
         vTaskDelete(NULL);
         return;
     }
@@ -1813,8 +1860,11 @@ static void audio_uplink_task(void *arg) {
 
     uint8_t *frame = heap_caps_malloc(APP_AUDIO_FRAME_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (frame == NULL) {
-        set_state(APP_AS_ERROR, "Audio buffer failed");
         s_uplink_running = false;
+        if (s_conversation_active) {
+            stop_conversation(false);
+        }
+        set_state(APP_AS_ERROR, "Audio buffer failed");
         vTaskDelete(NULL);
         return;
     }
