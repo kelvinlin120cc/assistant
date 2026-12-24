@@ -64,10 +64,11 @@ Tapping the chat icon opens the real-time transcript:
   English, with the same text that is being spoken aloud.
 - The transcript refreshes automatically while the page is open, so sentences
   appear live without interaction.
-- The bottom microphone button toggles the turn on/off; a double-tap mutes the
-  microphone while the reply continues. A reply finishing (the server's TTS
-  `stop`) turns the button off automatically.
-- **返回** returns to the home page and interrupts any active conversation.
+- The bottom microphone shares the home microphone's activation state: one tap
+  activates a continuous two-way conversation, and only a second tap turns it
+  off. A reply finishing (TTS `stop`) or an idle period never deactivates it.
+  A double-tap mutes microphone pickup while the reply continues.
+- **返回** returns to the home page without interrupting the active conversation.
 
 English speech and mixed Chinese/English punctuation render correctly in the
 transcript.

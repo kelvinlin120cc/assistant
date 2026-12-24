@@ -36,12 +36,12 @@ static const char *TAG = "app_wifi_ui";
 /* ap_list geometry, mirrored from ui/wifi_select.json. The pointer fallback
  * needs the rectangle in scene pixels; the list itself reports its own
  * viewport only to the framework. Keep these in sync with the JSON (x=40,
- * y=108, w=400, h=288, item_height=48). */
+ * y=108, w=400, h=280, item_height=56). */
 #define APP_WIFI_UI_LIST_X 40
 #define APP_WIFI_UI_LIST_Y 108
 #define APP_WIFI_UI_LIST_W 400
-#define APP_WIFI_UI_LIST_ROWS 6      /* 288 / 48: fully visible rows */
-#define APP_WIFI_UI_ROW_H 48
+#define APP_WIFI_UI_LIST_ROWS 5      /* 280 / 56: fully visible rows */
+#define APP_WIFI_UI_ROW_H 56
 /** Maximum press-to-release travel still counted as a tap (scene pixels). */
 #define APP_WIFI_UI_TAP_SLOP 12
 /** tap_queue sentinel: apply the initial page chrome instead of a row. The
@@ -108,6 +108,12 @@ struct app_wifi_ui {
     QueueHandle_t tap_queue;
     /** Set by destroy() to retire tap_task before the struct is freed. */
     volatile bool stopping;
+
+    /** Press state for the row-tap fallback. Per-handle instead of file-static
+     *  so a destroyed/recreated picker never inherits a stale release. */
+    bool press_active;
+    int32_t press_x;
+    int32_t press_y;
 };
 
 static const char *rssi_hint(int8_t rssi) {
@@ -157,12 +163,23 @@ static void set_list_page_visible(app_wifi_ui_handle_t h, bool visible) {
     if (!h->bound) {
         return;
     }
-    const esp_gsp_err_t err =
-        esp_gsp_set_visible(h->gsp, GSP_WIFI_SELECT_BIND_LIST_PAGE_VISIBLE, visible);
+    /* ESP-GSP 1.12.1 resolves container visibility reliably through the
+     * generated component key setter. The legacy bind-ID setter updates only
+     * the bind value on some builds and left the page blank after switching. */
+    esp_gsp_err_t err = gsp_wifi_select_list_page_set_visible(h->gsp, visible);
+    if (err != ESP_GSP_OK) {
+        err = esp_gsp_set_visible(h->gsp, GSP_WIFI_SELECT_BIND_LIST_PAGE_VISIBLE,
+                                  visible);
+    }
     if (err != ESP_GSP_OK) {
         ESP_LOGE(TAG, "set_visible(list_page,%d) failed: 0x%X", (int)visible,
                  (unsigned)err);
     }
+    bool actual = false;
+    const esp_gsp_err_t gerr =
+        gsp_wifi_select_list_page_get_visible(h->gsp, &actual);
+    ESP_LOGI(TAG, "set_visible(list_page,%d) err=0x%X get=0x%X actual=%d",
+             (int)visible, (unsigned)err, (unsigned)gerr, (int)actual);
     // empty_hint is NOT part of the page chrome. It overlaps ap_list
     // (y=220..280 sits inside the list's y=108..396) and, being declared
     // later in the scene, it renders and hit-tests above the list. Showing it
@@ -174,12 +191,20 @@ static void set_password_page_visible(app_wifi_ui_handle_t h, bool visible) {
     if (!h->bound) {
         return;
     }
-    const esp_gsp_err_t err =
-        esp_gsp_set_visible(h->gsp, GSP_WIFI_SELECT_BIND_PW_PAGE_VISIBLE, visible);
+    esp_gsp_err_t err = gsp_wifi_select_pw_page_set_visible(h->gsp, visible);
+    if (err != ESP_GSP_OK) {
+        err = esp_gsp_set_visible(h->gsp, GSP_WIFI_SELECT_BIND_PW_PAGE_VISIBLE,
+                                  visible);
+    }
     if (err != ESP_GSP_OK) {
         ESP_LOGE(TAG, "set_visible(pw_page,%d) failed: 0x%X", (int)visible,
                  (unsigned)err);
     }
+    bool actual = false;
+    const esp_gsp_err_t gerr =
+        gsp_wifi_select_pw_page_get_visible(h->gsp, &actual);
+    ESP_LOGI(TAG, "set_visible(pw_page,%d) err=0x%X get=0x%X actual=%d",
+             (int)visible, (unsigned)err, (unsigned)gerr, (int)actual);
 }
 
 static void switch_page(app_wifi_ui_handle_t h, app_wifi_ui_page_t page) {
@@ -354,43 +379,41 @@ static void on_pointer_sample(esp_gsp_handle_t gsp, int32_t x, int32_t y,
         h->on_pointer(x, y, pressed, h->pointer_ctx);
     }
 
-    static app_wifi_ui_handle_t press_owner;
-    static int32_t press_x, press_y;
-
     if (!h->bound || h->page != APP_WIFI_UI_PAGE_LIST) {
         return;   /* the keyboard owns the screen on the password page */
     }
 
     if (pressed) {
-        press_owner = h;
-        press_x = x;
-        press_y = y;
+        ESP_LOGI(TAG, "pointer down %d,%d bound=%d page=%d", (int)x, (int)y,
+                 (int)h->bound, (int)h->page);
+        h->press_active = true;
+        h->press_x = x;
+        h->press_y = y;
         return;
     }
-
-    ESP_LOGI(TAG, "pointer release %d,%d (press %d,%d) bound=%d page=%d",
-             (int)x, (int)y, (int)press_x, (int)press_y, (int)h->bound,
-             (int)h->page);
 
     /* Release. Require the same owner and a tight tolerance: a drag must be
      * left to the list so scrolling keeps working. */
-    if (press_owner != h) {
+    ESP_LOGI(TAG, "pointer up %d,%d bound=%d page=%d", (int)x, (int)y,
+             (int)h->bound, (int)h->page);
+    if (!h->press_active) {
         return;
     }
-    press_owner = NULL;
-    const int32_t dx = x - press_x, dy = y - press_y;
+    h->press_active = false;
+    const int32_t dx = x - h->press_x, dy = y - h->press_y;
     if (dx > APP_WIFI_UI_TAP_SLOP || dx < -APP_WIFI_UI_TAP_SLOP ||
             dy > APP_WIFI_UI_TAP_SLOP || dy < -APP_WIFI_UI_TAP_SLOP) {
         return;
     }
-    if (press_x < APP_WIFI_UI_LIST_X ||
-            press_x >= APP_WIFI_UI_LIST_X + APP_WIFI_UI_LIST_W ||
-            press_y < APP_WIFI_UI_LIST_Y ||
-            press_y >= APP_WIFI_UI_LIST_Y + APP_WIFI_UI_LIST_ROWS * APP_WIFI_UI_ROW_H) {
+    if (h->press_x < APP_WIFI_UI_LIST_X ||
+            h->press_x >= APP_WIFI_UI_LIST_X + APP_WIFI_UI_LIST_W ||
+            h->press_y < APP_WIFI_UI_LIST_Y ||
+            h->press_y >= APP_WIFI_UI_LIST_Y +
+                              APP_WIFI_UI_LIST_ROWS * APP_WIFI_UI_ROW_H) {
         return;
     }
     const uint32_t row =
-        (uint32_t)((press_y - APP_WIFI_UI_LIST_Y) / APP_WIFI_UI_ROW_H);
+        (uint32_t)((h->press_y - APP_WIFI_UI_LIST_Y) / APP_WIFI_UI_ROW_H);
     if (row >= h->ap_count) {
         ESP_LOGW(TAG, "tap row=%u beyond ap_count=%u", (unsigned)row,
                  (unsigned)h->ap_count);
@@ -448,7 +471,14 @@ esp_err_t app_wifi_ui_handle_gsp_event(app_wifi_ui_handle_t h,
     }
 
     if (gsp_wifi_select_event_is_on_ap_click(event)) {
-        select_ap(h, event->item);
+        /* The GSP event runs on the render task; defer the visibility setters
+         * to tap_task just like the pointer fallback so repeated taps never
+         * wedge the picker. */
+        const uint32_t item = event->item;
+        if (xQueueSend(h->tap_queue, &item, 0) != pdTRUE) {
+            ESP_LOGW(TAG, "ap click queue full; dropping item=%u",
+                     (unsigned)item);
+        }
         return ESP_OK;
     }
 
@@ -498,6 +528,7 @@ esp_err_t app_wifi_ui_create(esp_gsp_handle_t ui,
     h->page = APP_WIFI_UI_PAGE_LIST;
     h->pending_page = APP_WIFI_UI_PAGE_LIST;
     h->ap_count = 0;
+    h->press_active = false;
     h->list = ESP_GSP_LIST_NONE;
     h->bound = false;
     h->bind_failed = false;
@@ -681,6 +712,25 @@ esp_err_t app_wifi_ui_show_result(app_wifi_ui_handle_t h, bool ok,
     gsp_wifi_select_empty_hint_set_text(h->gsp, text);
     switch_page(h, APP_WIFI_UI_PAGE_LIST);
     return ESP_OK;
+}
+
+void app_wifi_ui_handle_raw_tap(app_wifi_ui_handle_t h, int32_t x, int32_t y) {
+    if (h == NULL || !h->bound || h->page != APP_WIFI_UI_PAGE_LIST) {
+        return;
+    }
+    if (x < APP_WIFI_UI_LIST_X ||
+            x >= APP_WIFI_UI_LIST_X + APP_WIFI_UI_LIST_W ||
+            y < APP_WIFI_UI_LIST_Y ||
+            y >= APP_WIFI_UI_LIST_Y + APP_WIFI_UI_LIST_ROWS * APP_WIFI_UI_ROW_H) {
+        return;
+    }
+    const uint32_t row =
+        (uint32_t)((y - APP_WIFI_UI_LIST_Y) / APP_WIFI_UI_ROW_H);
+    if (row >= h->ap_count) {
+        return;
+    }
+    ESP_LOGI(TAG, "raw tap row=%u queued", (unsigned)row);
+    (void)xQueueSend(h->tap_queue, &row, 0);
 }
 
 void app_wifi_ui_destroy(app_wifi_ui_handle_t *h) {

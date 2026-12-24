@@ -146,6 +146,12 @@ esp_err_t app_wifi_ui_show_list(app_wifi_ui_handle_t h);
 esp_err_t app_wifi_ui_show_result(app_wifi_ui_handle_t h, bool ok,
                                   const char *message);
 
+/** Handle a raw logical press-release coordinate from the board's touch
+ *  poller. When GSP runs with its own touch handle detached, injected pointers
+ *  do not reach esp_gsp_set_pointer_observer(), so the row-tap fallback needs
+ *  an explicit entry point. Coordinates are in scene pixels. */
+void app_wifi_ui_handle_raw_tap(app_wifi_ui_handle_t h, int32_t x, int32_t y);
+
 /** Drop the picker. Safe to call before the deferred bind settled.
  *
  *  esp-gsp has no list unbind API: a binding lives as long as the UI

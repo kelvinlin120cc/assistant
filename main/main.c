@@ -181,16 +181,15 @@ static TickType_t s_mic_last_tap;
  *  be asked to run ASR. Below this the audio is room noise, which the cloud
  *  sometimes interprets as a filler word and answers with unsolicited TTS. */
 #define APP_UTTERANCE_MIN_PEAK 600
-/** Auto-deactivate the microphone after 60 s with no voice conversation of any
- *  kind (speech uplink or server traffic), so a slow cloud reply is never cut
- *  off while an activated-but-unused microphone is freed after one minute. */
-#define APP_CONVERSATION_IDLE_MS 60000
-static TickType_t s_conversation_activity_tick;
-static void note_server_activity(void);
 
 /** A microphone tap arrived before the channel was open: start the turn from
  *  the channel-open event instead of dropping the request. */
 static volatile bool s_start_on_channel_open;
+/** Channel reopened while the microphone stayed active: restart the uplink
+ *  task from the picker task once the previous task has released itself. */
+static volatile bool s_reopen_uplink_pending;
+/** Last attempt to reopen a closed audio channel while the mic is active. */
+static TickType_t s_last_channel_reopen_tick;
 
 /** The picker's error line is wiped by the next AP-list poll. Hold the message
  *  until this tick so "wrong password" stays readable. */
@@ -262,8 +261,9 @@ static unsigned s_provision_failures;
  *  it before the AP starts is what keeps "current network" on the list. */
 static char s_picker_ssid[33];
 
-/** True from the microphone tap until the turn ends or is interrupted.
- *  The uplink task watches it so a second tap can stop the stream promptly. */
+/** True from the first microphone tap until the user taps the microphone
+ *  again. The uplink task watches it so a second tap stops the stream
+ *  promptly; no idle timer or silent utterance may clear it. */
 static volatile bool s_conversation_active;
 /** True when the picker was opened on an already-connected device, so a
  *  successful join can return to the settings page instead of rebooting. */
@@ -622,7 +622,6 @@ static void start_uplink_turn(void) {
 
 /** Start one turn: the microphone icon turns active and the uplink task runs. */
 static void start_conversation(void) {
-    s_conversation_activity_tick = xTaskGetTickCount();
     if (s_conversation_active) {
         return;
     }
@@ -646,13 +645,9 @@ static void start_conversation(void) {
     s_conversation_active = true;
     s_playback_drop = false;
     s_tts_stream_ended = false;
+    s_reopen_uplink_pending = false;
     sync_mic_icons();
     start_uplink_turn();
-}
-
-/** Any server traffic proves the session is alive and extends the idle timer. */
-static void note_server_activity(void) {
-    s_conversation_activity_tick = xTaskGetTickCount();
 }
 
 /** End the turn. @p interrupt also tells the server to drop the reply. */
@@ -679,6 +674,23 @@ static void stop_conversation(bool interrupt) {
         }
         set_state(APP_AS_ONLINE_IDLE, "Ready");
     }
+}
+
+/** Reopen the audio channel while the user keeps the microphone activated.
+ *  The server's goodbye closes the UDP channel without ending the MQTT
+ *  session; asking for a new hello restores bidirectional audio instead of
+ *  silently deactivating the microphone. Repeated attempts are paced by the
+ *  picker task's 5 s retry above. */
+static void request_audio_channel_reopen(void) {
+    if (!s_conversation_active) {
+        return;
+    }
+    s_last_channel_reopen_tick = xTaskGetTickCount();
+    s_playback_drop = true;
+    s_tts_stream_ended = false;
+    s_reopen_uplink_pending = true;
+    (void)app_xiaozhi_audio_open_channel();
+    set_state(APP_AS_WIFI_READY, "Reconnecting...");
 }
 
 /** The microphone icon is a toggle: start a turn, or stop the running one. */
@@ -1025,16 +1037,17 @@ static void wifi_picker_task(void *arg) {
         if (s_chat_pending) {
             s_chat_pending = false;
             if (application.status_ui != NULL && home_is_ready()) {
-                /* Every visit starts a fresh transcript with the mic off. The
-                 * bottom control is a toggle and the server's TTS stop turns it
-                 * back off, so entering the page must not start a turn. */
+                /* Navigation must not interrupt an activated microphone: only
+                 * tapping the mic again deactivates it. Show the ongoing
+                 * transcript instead of clearing it mid-conversation. */
 #if APP_AUDIO_ENABLE
-                if (s_conversation_active) {
-                    stop_conversation(true);
+                if (!s_conversation_active) {
+                    app_chat_log_clear();
                 }
-                (void)app_status_ui_set_chat_mic_active(application.status_ui, false);
-#endif
+                sync_mic_icons();
+#else
                 app_chat_log_clear();
+#endif
                 s_chat_visible = true;
                 (void)app_status_ui_set_chat_messages(application.status_ui);
                 request_status_page(APP_STATUS_PAGE_CHAT);
@@ -1045,10 +1058,7 @@ static void wifi_picker_task(void *arg) {
             if (application.status_ui != NULL) {
                 s_chat_visible = false;
 #if APP_AUDIO_ENABLE
-                if (s_conversation_active) {
-                    stop_conversation(true);
-                }
-                (void)app_status_ui_set_chat_mic_active(application.status_ui, false);
+                sync_mic_icons();
 #endif
                 request_status_page(APP_STATUS_PAGE_HOME);
             }
@@ -1090,15 +1100,18 @@ static void wifi_picker_task(void *arg) {
             }
             sync_mic_icons();
         }
-        /* Auto-deactivate the microphone after one minute without any voice
-         * conversation (speech uplink or server traffic). */
-        if (s_conversation_active) {
-            const TickType_t now = xTaskGetTickCount();
-            if ((TickType_t)(now - s_conversation_activity_tick) >=
-                    pdMS_TO_TICKS(APP_CONVERSATION_IDLE_MS)) {
-                ESP_LOGI(TAG, "conversation idle; deactivating the microphone");
-                stop_conversation(false);
-            }
+        /* Keep an activated microphone in a live bidirectional session: the
+         * server may end an idle channel with goodbye, and the previous uplink
+         * task may still be unwinding when the new channel arrives. */
+        if (s_conversation_active && !app_xiaozhi_audio_is_open() &&
+                (TickType_t)(xTaskGetTickCount() - s_last_channel_reopen_tick) >=
+                    pdMS_TO_TICKS(5000)) {
+            request_audio_channel_reopen();
+        }
+        if (s_conversation_active && s_reopen_uplink_pending &&
+                app_xiaozhi_audio_is_open() && !s_uplink_running) {
+            s_reopen_uplink_pending = false;
+            start_uplink_turn();
         }
 #endif
         if (s_picker_back_pending) {
@@ -1162,12 +1175,16 @@ static void touch_bridge_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+    ESP_LOGI(TAG, "touch bridge started");
     esp_lcd_touch_point_data_t data[1];
     uint8_t point_cnt = 0;
     bool pressed_prev = false;
     uint16_t last_x = 0;
     uint16_t last_y = 0;
+    uint16_t press_x = 0;
+    uint16_t press_y = 0;
     uint8_t release_misses = 0;
+    TickType_t last_diag = 0;
     while (true) {
         /* CST9220 caches its report in tp->data; read_data performs the I2C
          * transfer and get_data only exposes those cached coordinates. */
@@ -1177,13 +1194,26 @@ static void touch_bridge_task(void *arg)
         } else {
             point_cnt = 0;
         }
+        const TickType_t now = xTaskGetTickCount();
+        if ((TickType_t)(now - last_diag) >= pdMS_TO_TICKS(5000)) {
+            last_diag = now;
+            ESP_LOGI(TAG, "touch bridge alive: read=%s points=%u",
+                     esp_err_to_name(err), (unsigned)point_cnt);
+        }
         const bool pressed = (err == ESP_OK && point_cnt > 0);
         if (pressed) {
             release_misses = 0;
             const uint16_t x = data[0].x;
             const uint16_t y = data[0].y;
+            bool inject_down = false;
             if (!pressed_prev) {
                 pressed_prev = true;
+                last_x = x;
+                last_y = y;
+                press_x = x;
+                press_y = y;
+                inject_down = true;
+                ESP_LOGI(TAG, "touch bridge press %u,%u", (unsigned)x, (unsigned)y);
                 /* Raw fallback for the settings BACK button: a scene switch
                  * can leave GSP's hit test stale for one tap. Setting the same
                  * flag the CALL handler uses is idempotent. */
@@ -1192,10 +1222,16 @@ static void touch_bridge_task(void *arg)
                         x >= 24 && x <= 120 && y >= 20 && y <= 64) {
                     s_back_pending = true;
                 }
-            }
-            if (x != last_x || y != last_y) {
+            } else if (x != last_x || y != last_y) {
                 last_x = x;
                 last_y = y;
+                inject_down = true;
+            }
+            /* Always inject a down on a new press, even at the same coordinates
+             * as the previous tap. last_x/last_y persist across releases, so
+             * gating on coordinate change dropped repeated taps on the same
+             * hotspot row or button (only the release reached GSP). */
+            if (inject_down) {
                 esp_err_t inject_err = esp_gsp_inject_touch(
                                            application.ui, (int16_t)x, (int16_t)y, true);
                 if (inject_err != ESP_GSP_OK) {
@@ -1210,10 +1246,22 @@ static void touch_bridge_task(void *arg)
                 continue;
             }
             pressed_prev = false;
+            ESP_LOGI(TAG, "touch bridge release %u,%u", (unsigned)last_x,
+                     (unsigned)last_y);
             esp_err_t inject_err = esp_gsp_inject_touch(
                                        application.ui, (int16_t)last_x, (int16_t)last_y, false);
             if (inject_err != ESP_GSP_OK) {
                 ESP_LOGW(TAG, "touch bridge inject up failed: %d", (int)inject_err);
+            }
+            /* With GSP's touch handle detached, injected pointers do not call
+             * esp_gsp_set_pointer_observer(). Feed the Wi-Fi picker's row-tap
+             * fallback directly from the confirmed press/release pair. */
+            if (application.wifi_picker_active && application.wifi_ui != NULL &&
+                    (int)last_x - (int)press_x >= -12 &&
+                    (int)last_x - (int)press_x <= 12 &&
+                    (int)last_y - (int)press_y >= -12 &&
+                    (int)last_y - (int)press_y <= 12) {
+                app_wifi_ui_handle_raw_tap(application.wifi_ui, last_x, last_y);
             }
         }
         vTaskDelay(pdMS_TO_TICKS(APP_TOUCH_POLL_MS));
@@ -1443,7 +1491,6 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             set_status("MQTT reconnecting");
             break;
         case APP_XZ_EVT_WS_TEXT: {
-            note_server_activity();
             /* The server's ordinary text frames (hello, stt, tts ...) carry no
              * activation information. A previous version treated any of them as
              * "code fetch failed", which overwrote the correct state as soon as
@@ -1459,7 +1506,6 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             break;
         }
         case APP_XZ_EVT_CHANNEL_OPEN: {
-            note_server_activity();
             /* The server chose the audio rate; the codec must follow it rather
              * than the 16 kHz the hello requested. */
             const uint32_t rate = app_xiaozhi_audio_sample_rate();
@@ -1518,7 +1564,11 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             if (s_start_on_channel_open) {
                 s_start_on_channel_open = false;
                 ESP_LOGI(TAG, "channel ready; starting the pending conversation");
-                start_conversation();
+                if (s_conversation_active) {
+                    s_reopen_uplink_pending = true;
+                } else {
+                    start_conversation();
+                }
             }
 #endif
             break;
@@ -1526,15 +1576,17 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
         case APP_XZ_EVT_CHANNEL_CLOSED:
             set_status("Channel closed");
 #if APP_AUDIO_ENABLE
-            /* The server ended the session: a live turn cannot continue. */
+            /* The server ended an idle audio channel. While the microphone is
+             * activated, keep the bidirectional session by asking for a new
+             * hello instead of deactivating the microphone. */
             if (s_conversation_active) {
-                stop_conversation(false);
+                ESP_LOGI(TAG, "channel closed while microphone active; reopening");
+                request_audio_channel_reopen();
             }
 #endif
             break;
 #if APP_AUDIO_ENABLE
         case APP_XZ_EVT_TTS_STOP:
-            note_server_activity();
             /* The server stopped generating; buffered speech still has to be
              * played. The playback task completes the turn once its queue is
              * empty and the trailing-packet grace has elapsed. A STOP that
@@ -1546,7 +1598,6 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
             break;
 #endif
         case APP_XZ_EVT_WS_AUDIO: {
-            note_server_activity();
             /* Decrypted Opus frame from the transport: hand it to the playback
              * task instead of decoding inside the receive callback. */
             ++s_audio_frames_rx;
@@ -1728,7 +1779,6 @@ static void audio_playback_task(void *arg) {
         } else {
             ++played;
             if ((played % PLAYBACK_STATS_EVERY) == 0) {
-                s_conversation_activity_tick = xTaskGetTickCount();
                 app_audio_bridge_stats_t stats;
                 if (app_audio_bridge_get_stats(&stats) == ESP_OK) {
                     ESP_LOGI(TAG,
@@ -1781,6 +1831,13 @@ static void audio_uplink_task(void *arg) {
             vTaskDelete(NULL);
             return;
         }
+        if (!app_xiaozhi_audio_is_open()) {
+            ESP_LOGI(TAG, "uplink stopped: audio channel closed");
+            heap_caps_free(frame);
+            s_uplink_running = false;
+            vTaskDelete(NULL);
+            return;
+        }
         if (s_mic_muted) {
             /* Double tap while speaking: keep the channel and let the server
              * finish the reply, but stop feeding it microphone samples. */
@@ -1820,11 +1877,19 @@ static void audio_uplink_task(void *arg) {
      * word ("嗯"), making the assistant reply when nobody spoke. A near-silent
      * 2 s window is aborted locally instead of triggering ASR/TTS. */
     if (sent > 0 && utterance_peak < APP_UTTERANCE_MIN_PEAK) {
-        ESP_LOGI(TAG, "silent utterance (peak=%u, frames=%d); aborting without ASR",
+        ESP_LOGI(TAG, "silent utterance (peak=%u, frames=%d); aborting without ASR and listening again",
                  (unsigned)utterance_peak, sent);
-        (void)app_xiaozhi_audio_abort();
         s_uplink_running = false;
-        stop_conversation(false);
+        (void)app_xiaozhi_audio_abort();
+        vTaskDelay(pdMS_TO_TICKS(200));
+        /* The microphone stays activated: only a second tap turns it off. */
+        if (s_conversation_active && !s_mic_muted) {
+            if (app_xiaozhi_audio_is_open()) {
+                start_uplink_turn();
+            } else {
+                request_audio_channel_reopen();
+            }
+        }
         vTaskDelete(NULL);
         return;
     }
@@ -1832,7 +1897,6 @@ static void audio_uplink_task(void *arg) {
     char line[40];
     snprintf(line, sizeof(line), "Sent %d frames", sent);
     ESP_LOGI(TAG, "utterance sent: %d frames peak=%u", sent, (unsigned)utterance_peak);
-    s_conversation_activity_tick = xTaskGetTickCount();
     set_state(APP_AS_THINKING, line);
     s_uplink_running = false;
     vTaskDelete(NULL);
