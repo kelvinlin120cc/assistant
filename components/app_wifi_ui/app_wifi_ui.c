@@ -37,12 +37,12 @@ static const char *TAG = "app_wifi_ui";
 /* ap_list geometry, mirrored from ui/wifi_select.json. The pointer fallback
  * needs the rectangle in scene pixels; the list itself reports its own
  * viewport only to the framework. Keep these in sync with the JSON (x=40,
- * y=108, w=400, h=280, item_height=56). */
+ * y=212, w=400, h=272, item_height=68). */
 #define APP_WIFI_UI_LIST_X 40
-#define APP_WIFI_UI_LIST_Y 108
+#define APP_WIFI_UI_LIST_Y 212
 #define APP_WIFI_UI_LIST_W 400
-#define APP_WIFI_UI_LIST_ROWS 5      /* 280 / 56: fully visible rows */
-#define APP_WIFI_UI_ROW_H 56
+#define APP_WIFI_UI_LIST_ROWS 4      /* 272 / 68: fully visible rows */
+#define APP_WIFI_UI_ROW_H 68
 /** Maximum press-to-release travel still counted as a tap (scene pixels). */
 #define APP_WIFI_UI_TAP_SLOP 12
 /** tap_queue sentinel: apply the initial page chrome instead of a row. The
@@ -156,8 +156,22 @@ static esp_err_t bind_row(esp_gsp_handle_t gsp, esp_gsp_row_t row,
     if (err != ESP_OK) {
         return err;
     }
-    return gsp_wifi_select_wifi_row_row_set_row_rssi_text(gsp, row,
-                                                          rssi_hint(ap->rssi));
+    char detail[48];
+    snprintf(detail, sizeof(detail), "%s · %s",
+             current ? "已保存" : (ap->authmode == 0 ? "开放" : "WPA"),
+             rssi_hint(ap->rssi));
+    return gsp_wifi_select_wifi_row_row_set_row_detail_text(gsp, row, detail);
+}
+
+/** Keep the "saved network" card in sync with the SSID the device is
+ *  configured for. Hidden when nothing has ever been saved successfully. */
+static void apply_saved_card(app_wifi_ui_handle_t h) {
+    if (!h->bound) {
+        return;
+    }
+    (void)gsp_wifi_select_saved_card_set_visible(h->gsp, h->has_current);
+    (void)gsp_wifi_select_saved_ssid_set_text(h->gsp,
+                                              h->has_current ? h->current_ssid : "");
 }
 
 /** Hide/show the whole list page through its container's visible bind.
@@ -241,6 +255,7 @@ static void apply_initial_chrome(app_wifi_ui_handle_t h) {
     // first set_ap_list() poll. It has only a text bind, so emptying the text
     // is what hides it -- a bare object key cannot be toggled.
     gsp_wifi_select_empty_hint_set_text(h->gsp, "");
+    apply_saved_card(h);
     set_password_page_visible(h, false);
     set_list_page_visible(h, true);
     if (h->pending_page == APP_WIFI_UI_PAGE_PASSWORD) {
@@ -525,6 +540,17 @@ esp_err_t app_wifi_ui_handle_gsp_event(app_wifi_ui_handle_t h,
         return ESP_OK;
     }
 
+    if (gsp_wifi_select_event_is_on_refresh(event)) {
+        app_wifi_ui_event_data_t data = {
+            .type = APP_WIFI_UI_EVENT_RESCAN,
+            .ssid = NULL,
+            .password = NULL,
+            .needs_password = false,
+        };
+        dispatch(h, &data);
+        return ESP_OK;
+    }
+
     if (gsp_wifi_select_event_is_kb_key(event)) {
         // The keyboard only routes OK to the application; character and DEL
         // keys are consumed by the framework-owned edit buffer.
@@ -644,6 +670,9 @@ esp_err_t app_wifi_ui_set_ap_list(app_wifi_ui_handle_t h, const void *aps,
     if (!h->bound) {
         return ESP_OK;   // deferred; apply_initial_chrome() replays the chrome
     }
+    char found[32];
+    snprintf(found, sizeof(found), "找到 %u 个网络", (unsigned)count);
+    (void)gsp_wifi_select_found_count_set_text(h->gsp, found);
     if (h->list != ESP_GSP_LIST_NONE) {
         const esp_err_t terr =
             esp_gsp_list_set_total(h->gsp, h->list, (uint32_t)count);
@@ -676,16 +705,21 @@ esp_err_t app_wifi_ui_set_current_ssid(app_wifi_ui_handle_t h, const char *ssid)
     if (ssid == NULL || ssid[0] == '\0') {
         h->current_ssid[0] = '\0';
         h->has_current = false;
+        apply_saved_card(h);
         return ESP_OK;
     }
     snprintf(h->current_ssid, sizeof(h->current_ssid), "%s", ssid);
     h->has_current = true;
+    apply_saved_card(h);
     return ESP_OK;
 }
 
 esp_err_t app_wifi_ui_set_portal_hint(app_wifi_ui_handle_t h, const char *text) {
-    if (h == NULL || text == NULL) {
+    if (h == NULL) {
         return ESP_ERR_INVALID_ARG;
+    }
+    if (text == NULL) {
+        text = "";
     }
     if (!h->bound) {
         return ESP_OK;

@@ -119,10 +119,10 @@ esp_err_t app_wifi_ui_set_ap_list(app_wifi_ui_handle_t h,
 
 /** Mark which row is the network the device is configured for.
  *
- *  Drawn as a "current network" badge on that row. The application passes the
- *  saved SSID before showing the list: opening the picker stops the station, so
- *  the picker cannot read a live association to decide this itself. NULL or ""
- *  clears the mark.
+ *  Drawn as the "saved network" card and a per-row badge. The application
+ *  passes the saved SSID before showing the list: opening the picker stops the
+ *  station, so the picker cannot read a live association to decide this itself.
+ *  NULL or "" hides the card and clears the mark.
  *
  *  Safe from any task and before the deferred bind settles. */
 esp_err_t app_wifi_ui_set_current_ssid(app_wifi_ui_handle_t h, const char *ssid);
@@ -133,8 +133,9 @@ esp_err_t app_wifi_ui_set_list_hint(app_wifi_ui_handle_t h, const char *text);
 /** Set the phone-portal hint in the list page footer.
  *
  *  The compiled label cannot name the real SoftAP: its suffix is derived from
- *  the MAC. The composition root replaces it once the picker is ready. No-op
- *  before the deferred bind settles. */
+ *  the MAC. The composition root replaces it once the picker is ready, and
+ *  passes NULL to hide it when a saved network exists. No-op before the
+ *  deferred bind settles. */
 esp_err_t app_wifi_ui_set_portal_hint(app_wifi_ui_handle_t h, const char *text);
 
 /** Show the password page for @p ssid, clearing any previous input. */

@@ -848,6 +848,17 @@ static void update_portal_hint(void) {
     if (app_wifi_prov_format_ap_ssid(ssid, sizeof(ssid)) != ESP_OK) {
         return;
     }
+    /* The phone portal is only a fallback for a device with no saved network. */
+    char saved[33] = "";
+    if (s_picker_ssid[0] != '\0') {
+        snprintf(saved, sizeof(saved), "%s", s_picker_ssid);
+    } else {
+        (void)app_wifi_prov_get_connected_ssid(saved, sizeof(saved));
+    }
+    if (saved[0] != '\0') {
+        app_wifi_ui_set_portal_hint(application.wifi_ui, NULL);
+        return;
+    }
     char hint[80];
     snprintf(hint, sizeof(hint), "Or join %s at 192.168.4.1", ssid);
     app_wifi_ui_set_portal_hint(application.wifi_ui, hint);
