@@ -947,34 +947,6 @@
                                        }
                                    ]
                     },
-                    {
-                        "type":  "image",
-                        "parent":  4,
-                        "name":  "ic_mic_mute",
-                        "x":  0,
-                        "y":  0,
-                        "w":  96,
-                        "h":  96,
-                        "image":  "ic_mic_mute.png",
-                        "fit":  "stretch",
-                        "hidden":  true,
-                        "bind":  "mic_mute_visible",
-                        "bind_target":  "visible"
-                    },
-                    {
-                        "type":  "image",
-                        "parent":  49,
-                         "name":  "chat_mic_mute",
-                         "x":  0,
-                         "y":  0,
-                         "w":  64,
-                         "h":  64,
-                         "image":  "ic_mic_mute.png",
-                         "fit":  "stretch",
-                         "hidden":  true,
-                         "bind":  "chat_mic_mute_visible",
-                         "bind_target":  "visible"
-                     },
                      {
                          "type":  "image",
                          "parent":  4,

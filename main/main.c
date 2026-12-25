@@ -173,11 +173,6 @@ static volatile bool s_chat_back_pending;
 static volatile bool s_settings_pending;
 static volatile bool s_back_pending;
 static volatile bool s_mic_pending;
-/** 1 = single tap (toggle), 2 = double tap (mute while speaking). Set on the
- *  render task together with s_mic_pending, applied by wifi_picker_task. */
-static volatile int s_mic_tap_count;
-#define APP_MIC_DOUBLE_TAP_MS 350
-static TickType_t s_mic_last_tap;
 
 /** A microphone tap arrived before the channel was open: start the turn from
  *  the channel-open event instead of dropping the request. */
@@ -265,15 +260,11 @@ static volatile bool s_conversation_active;
 /** True when the picker was opened on an already-connected device, so a
  *  successful join can return to the settings page instead of rebooting. */
 static bool s_reprovisioning;
-/** True while an upstream capture task owns the microphone. Muting pauses that
- *  task's sends; it does not end the assistant's reply. */
+/** True while an upstream capture task owns the microphone. */
 static volatile bool s_uplink_running;
 /** Set when the server VAD ended the utterance (TTS_START) so the capture task
  *  stops streaming without sending listen-stop. */
 static volatile bool s_uplink_stop_requested;
-/** Captured microphone input is paused by a double tap while the assistant
- *  keeps speaking. A single tap still ends the whole conversation. */
-static volatile bool s_mic_muted;
 /** Set by the picker's BACK control (render task), consumed by
  *  wifi_picker_task. */
 static volatile bool s_picker_back_pending;
@@ -596,13 +587,11 @@ static void sync_mic_icons(void) {
     }
     (void)app_status_ui_set_mic_active(application.status_ui, s_conversation_active);
     (void)app_status_ui_set_chat_mic_active(application.status_ui, s_conversation_active);
-    (void)app_status_ui_set_mic_muted(application.status_ui, s_mic_muted);
 }
 
-/** Start (or restart) the upstream capture task. Muting never starts a task:
- *  the already-running one simply skips its sends until unmuted. */
+/** Start (or restart) the upstream capture task. */
 static void start_uplink_turn(void) {
-    if (!s_conversation_active || s_mic_muted || s_uplink_running) {
+    if (!s_conversation_active || s_uplink_running) {
         return;
     }
     if (!app_xiaozhi_mqtt_is_connected()) {
@@ -642,7 +631,6 @@ static void start_conversation(void) {
         set_state(APP_AS_ERROR, "No connection");
         return;
     }
-    s_mic_muted = false;
     if (!app_xiaozhi_audio_is_open()) {
         /* The server ends idle sessions; ask for a new channel and start the
          * turn as soon as it arrives instead of refusing the tap. */
@@ -668,7 +656,6 @@ static void stop_conversation(bool interrupt) {
     const bool was_active = s_conversation_active;
     s_conversation_active = false;
     s_uplink_stop_requested = false;
-    s_mic_muted = false;
     sync_mic_icons();
     if (interrupt && was_active) {
         ESP_LOGI(TAG, "conversation interrupted by the microphone");
@@ -718,7 +705,6 @@ static void interrupt_and_listen(void) {
     if (!s_conversation_active) {
         return;
     }
-    s_mic_muted = false;
     sync_mic_icons();
     ESP_LOGI(TAG, "reply interrupted by the microphone; listening again");
     (void)app_xiaozhi_audio_abort();
@@ -753,45 +739,11 @@ static void handle_mic_single(void) {
     /* While the microphone is listening, a tap still ends the conversation.
      * While the reply is being prepared or played, a tap aborts it and starts
      * listening again at once, keeping the microphone active. */
-    if (s_uplink_running || s_mic_muted) {
+    if (s_uplink_running) {
         stop_conversation(true);
     } else {
         interrupt_and_listen();
     }
-}
-
-/** Double tap while speaking pauses the microphone only. The assistant keeps
- *  its channel and finishes the reply, so the user can hear it in quiet. */
-static void handle_mic_double(void) {
-    if (!s_conversation_active) {
-        start_conversation();
-        return;
-    }
-    s_mic_muted = !s_mic_muted;
-    sync_mic_icons();
-    if (s_mic_muted) {
-        set_status("Listening paused - double-tap to resume");
-        ESP_LOGI(TAG, "microphone muted; the assistant keeps speaking");
-    } else {
-        set_status("Listening resumed");
-        start_uplink_turn();
-    }
-}
-
-/** Record a tap on either microphone icon. Runs on the render task: only the
- *  count and a flag are touched; GSP setters wait for wifi_picker_task. */
-static void record_mic_tap(void) {
-    const TickType_t now = xTaskGetTickCount();
-    const bool doubled = s_mic_last_tap != 0 &&
-        (now - s_mic_last_tap) <= pdMS_TO_TICKS(APP_MIC_DOUBLE_TAP_MS);
-    if (doubled) {
-        s_mic_tap_count = 2;
-        s_mic_last_tap = 0;
-    } else {
-        s_mic_tap_count = 1;
-        s_mic_last_tap = now;
-    }
-    s_mic_pending = true;
 }
 #endif  /* APP_AUDIO_ENABLE */
 
@@ -833,7 +785,7 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
     }
     if (app_status_ui_is_chat_mic_event(event)) {
 #if APP_AUDIO_ENABLE
-        record_mic_tap();
+        s_mic_pending = true;
 #endif
         return;
     }
@@ -847,7 +799,7 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event,
     }
     if (app_status_ui_is_mic_event(event)) {
 #if APP_AUDIO_ENABLE
-        record_mic_tap();
+        s_mic_pending = true;
 #endif
         return;
     }
@@ -1149,13 +1101,7 @@ static void wifi_picker_task(void *arg) {
 #if APP_AUDIO_ENABLE
         if (s_mic_pending) {
             s_mic_pending = false;
-            const int taps = s_mic_tap_count;
-            s_mic_tap_count = 0;
-            if (taps == 2) {
-                handle_mic_double();
-            } else {
-                handle_mic_single();
-            }
+            handle_mic_single();
             sync_mic_icons();
         }
         /* Keep an activated microphone in a live bidirectional session: the
@@ -1946,13 +1892,6 @@ static void audio_uplink_task(void *arg) {
             ESP_LOGW(TAG, "uplink reached the %d s cap; closing the utterance",
                      APP_UPLINK_MAX_SECONDS);
             break;
-        }
-        if (s_mic_muted) {
-            /* Double tap while speaking: keep the channel and let the server
-             * finish the reply, but stop feeding it microphone samples. */
-            vTaskDelay(pdMS_TO_TICKS(APP_XIAOZHI_FRAME_DURATION));
-            ++frames;
-            continue;
         }
         const bool trace = (frames % 25u) == 0;
         size_t len = 0;

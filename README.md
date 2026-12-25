@@ -23,8 +23,7 @@ you need to start a conversation:
 - **Microphone (center, bottom)** — starts a conversation; the icon turns orange
   while the device is listening or responding. Tap it again at any time to
   interrupt the current turn (the pending reply is discarded and the session is
-  aborted). A quick double-tap while speaking pauses/resumes only the microphone
-  so you can listen to the reply without interrupting it.
+  aborted).
 - **Chat (bottom right)** — opens the live transcript page.
 
 The microphone and chat icons are greyed out and non-interactive until Wi-Fi is
@@ -67,7 +66,6 @@ Tapping the chat icon opens the real-time transcript:
 - The bottom microphone shares the home microphone's activation state: one tap
   activates a continuous two-way conversation, and only a second tap turns it
   off. A reply finishing (TTS `stop`) or an idle period never deactivates it.
-  A double-tap mutes microphone pickup while the reply continues.
 - **返回** returns to the home page without interrupting the active conversation.
 
 English speech and mixed Chinese/English punctuation render correctly in the
@@ -189,7 +187,7 @@ If a Gateway crash left an orphaned ownership record, clear it with
 ### 2.6 Everyday use
 
 - Tap the **microphone** on the home page to start talking; tap again to stop,
-  or double-tap while speaking to mute the microphone only.
+  or to interrupt the current reply and listen again.
 - Tap **chat** to watch the live transcript while you talk.
 - Tap the **gear** to review Wi-Fi status, adjust volume/mute, and see the
   device code. With no Wi-Fi configured, this opens the hotspot picker.
