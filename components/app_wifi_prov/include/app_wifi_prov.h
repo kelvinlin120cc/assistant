@@ -133,6 +133,17 @@ esp_err_t app_wifi_prov_connect(const char *ssid, const char *password);
 /** True when the config AP (and therefore on-device picking) is available. */
 bool app_wifi_prov_is_config_mode(void);
 
+/** Look up a password saved by a previous successful connection to @p ssid.
+ *
+ *  Reads the in-memory credential list loaded from NVS namespace "wifi" by
+ *  SsidManager; no NVS access or logging happens here. An empty password
+ *  represents a saved open network. The caller owns @p out and must wipe it
+ *  after use; never log the returned value.
+ *
+ *  @return ESP_OK when @p ssid has a saved entry, ESP_ERR_NOT_FOUND otherwise,
+ *          ESP_ERR_INVALID_ARG / ESP_ERR_INVALID_SIZE for bad arguments. */
+esp_err_t app_wifi_prov_get_saved_password(const char *ssid, char *out, size_t out_len);
+
 #ifdef __cplusplus
 }
 #endif

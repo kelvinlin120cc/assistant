@@ -43,6 +43,10 @@ or diagnostics clutter the home screen.
 
 When you join a different network from the picker:
 
+- Selecting an SSID that was joined successfully before reuses its saved
+  password and connects immediately without asking for the password again. If
+  that password was changed on the router and the join fails, the next
+  selection of the same SSID opens the password page for a new one.
 - Tapping **OK** on the password page immediately leaves the keyboard and shows
   **Connecting...**.
 - On success the device returns to the settings page and refreshes the network

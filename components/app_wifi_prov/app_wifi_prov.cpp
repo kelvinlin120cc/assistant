@@ -2,6 +2,7 @@
 
 #include "app_wifi_prov.h"
 #include "app_wifi_prov_ap_filter.h"
+#include "app_wifi_prov_saved.h"
 
 #include <cstdio>
 #include <cstring>
@@ -225,6 +226,18 @@ extern "C" esp_err_t app_wifi_prov_get_mac(char *out, size_t out_len) {
 
 extern "C" bool app_wifi_prov_is_config_mode(void) {
     return WifiManager::GetInstance().IsConfigMode();
+}
+
+extern "C" esp_err_t app_wifi_prov_get_saved_password(const char *ssid,
+                                                      char *out, size_t out_len) {
+    const auto &list = SsidManager::GetInstance().GetSsidList();
+    std::vector<app_wifi_prov_saved_entry_t> entries;
+    entries.reserve(list.size());
+    for (const auto &item : list) {
+        entries.push_back({item.ssid.c_str(), item.password.c_str()});
+    }
+    return app_wifi_prov_find_saved_password(entries.data(), entries.size(),
+                                             ssid, out, out_len);
 }
 
 extern "C" esp_err_t app_wifi_prov_format_ap_ssid(char *out, size_t out_len) {

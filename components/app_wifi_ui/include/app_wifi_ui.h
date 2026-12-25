@@ -29,7 +29,9 @@ typedef enum {
 /** Why the picker is asking the application to act. */
 typedef enum {
     /** A row was tapped. @c ssid is set, @c needs_password says whether the
-     *  UI already moved to the password page. */
+     *  UI already moved to the password page. When a saved credential was
+     *  reused, @c needs_password is false and @c password holds that saved
+     *  password (empty for an open network); otherwise @c password is NULL. */
     APP_WIFI_UI_EVENT_SSID_PICKED = 0,
     /** The keypad's OK was pressed. @c password holds the typed text; the
      *  application must validate it off the UI task. */
@@ -137,6 +139,14 @@ esp_err_t app_wifi_ui_set_portal_hint(app_wifi_ui_handle_t h, const char *text);
 
 /** Show the password page for @p ssid, clearing any previous input. */
 esp_err_t app_wifi_ui_show_password(app_wifi_ui_handle_t h, const char *ssid);
+
+/** Require manual password entry on the next selection of @p ssid.
+ *
+ *  Called after a saved credential was rejected by the AP, so the user can
+ *  enter the router's current password instead of reusing a stale one.
+ *  Showing the password page for @p ssid clears this override. Safe from any
+ *  task; NULL or "" clears all overrides. */
+esp_err_t app_wifi_ui_force_password_prompt(app_wifi_ui_handle_t h, const char *ssid);
 
 /** Return to the list page. */
 esp_err_t app_wifi_ui_show_list(app_wifi_ui_handle_t h);

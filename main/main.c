@@ -145,6 +145,7 @@ typedef struct {
     esp_err_t result;
     char ssid[33];
     char password[65];   /**< Wiped with mbedtls_platform_zeroize() after use. */
+    bool used_saved_password;
 } wifi_connect_result_t;
 
 static QueueHandle_t s_connect_queue;
@@ -1294,12 +1295,13 @@ static void on_wifi_ui_event(const app_wifi_ui_event_data_t *event, void *ctx) {
     }
     switch (event->type) {
         case APP_WIFI_UI_EVENT_SSID_PICKED:
-            // Open networks skip the password page and go straight to connect.
-            if (!event->needs_password) {
-                ESP_LOGI(TAG, "Open network selected; connecting");
-            } else {
+            /* Open networks and networks with a verified saved credential skip
+             * the password page and go straight to connect. */
+            if (event->needs_password) {
                 return;
             }
+            ESP_LOGI(TAG, "%s selected; connecting",
+                     event->password ? "Saved network" : "Open network");
             /* fall through */
         case APP_WIFI_UI_EVENT_PASSWORD_SUBMIT: {
             // One attempt at a time: the queue has a single slot, and a second
@@ -1316,6 +1318,8 @@ static void on_wifi_ui_event(const app_wifi_ui_event_data_t *event, void *ctx) {
             snprintf(job->ssid, sizeof(job->ssid), "%s", event->ssid ? event->ssid : "");
             snprintf(job->password, sizeof(job->password), "%s",
                      event->password ? event->password : "");
+            job->used_saved_password = event->type == APP_WIFI_UI_EVENT_SSID_PICKED &&
+                                       event->password != NULL;
             s_connect_in_flight = true;
             s_wifi_connecting = true;
             if (xTaskCreate(wifi_connect_task, "wifi_connect", 6144, job, 4,
@@ -1394,6 +1398,9 @@ static void poll_connect_results(void) {
         s_provision_failures = 0;
         s_wifi_error_until = 0;
         s_wifi_show_connecting_pending = false;
+        if (application.wifi_ui != NULL) {
+            (void)app_wifi_ui_force_password_prompt(application.wifi_ui, NULL);
+        }
         const bool was_reprovisioning = s_reprovisioning;
         s_reprovisioning = false;
         /* The join already happened inside app_wifi_prov_connect(), which
@@ -1426,6 +1433,12 @@ static void poll_connect_results(void) {
         ESP_LOGI(TAG, "Credentials accepted; station already joined");
     } else {
         ESP_LOGW(TAG, "Connect rejected: %s", esp_err_to_name(done.result));
+        /* A saved password can go stale when the router changes it. Require
+         * manual entry on the next selection of this SSID so the user is not
+         * trapped retrying the same rejected credential. */
+        if (done.used_saved_password && application.wifi_ui != NULL) {
+            (void)app_wifi_ui_force_password_prompt(application.wifi_ui, done.ssid);
+        }
         if (application.wifi_ui != NULL && application.wifi_picker_active) {
             // Report first, then re-read the list: refresh_ap_list() rewrites
             // the hint, so the error text must be the last word on that line.

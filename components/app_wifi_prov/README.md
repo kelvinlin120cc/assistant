@@ -10,7 +10,8 @@ provisioning, and forwarding Wi-Fi events to the composition root.
 - `esp_event`, `nvs_flash`, `log` (IDF built-ins).
 
 ## Public interface
-`include/app_wifi_prov.h` — `init()`, `start()`, `is_connected()`, `get_mac()`.
+`include/app_wifi_prov.h` — `init()`, `start()`, `is_connected()`, `get_mac()`,
+`get_saved_password()`.
 Events are delivered through `app_wifi_prov_cb_t` on the Wi-Fi event task.
 
 ## Minimal usage
@@ -42,3 +43,8 @@ The saved channel is `0` (unknown) because the library keeps the last connected
 channel private when saving from station mode; the station then scans all
 channels on the next boot. The provisioning path saves the channel reported by
 the verified association.
+
+`app_wifi_prov_get_saved_password()` exposes the verified credentials held by
+`SsidManager` (NVS namespace `wifi`, up to 10 networks) so the on-device picker
+can reconnect to a previously successful SSID without asking for the password
+again. It never logs passwords; callers must wipe their output buffer after use.
