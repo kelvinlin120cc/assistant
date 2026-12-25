@@ -1,0 +1,43 @@
+{
+  "schema": "mosaico-ideas/project-release/1",
+  "project": {
+    "title": "小智数字人助手",
+    "content_type": "software",
+    "category_id": 29,
+    "tags": ["语音助手", "数字人", "AI对话", "小智", "ESP-Mosaico"],
+    "external_links": [
+      {
+        "label": "GitHub",
+        "url": "https://github.com/kelvinlin120cc/assistant",
+        "platform": "github"
+      }
+    ]
+  },
+  "firmware": "build/assistant-system-update.irisfw",
+  "website": {
+    "readme": "docs/ideas-readme.md",
+    "changelog": "docs/ideas-changelog.md",
+    "covers": ["docs/images/home.png"],
+    "resources": ["docs/images/chat.png"],
+    "attachments": []
+  },
+  "device": {
+    "default_locale": "zh-CN",
+    "presentations": {
+      "zh-CN": {
+        "mode": "generate",
+        "name": "小智数字人助手",
+        "description": "点击话筒即可对话的语音数字人助手，支持实时字幕、打断重听、音量调节与 Wi-Fi 切换。",
+        "font": "components/app_status_ui/ui/fonts/NotoSansSC-Regular-dynamic.ttf",
+        "icon": "design/home-redesign/avatar.png"
+      },
+      "en": {
+        "mode": "generate",
+        "name": "Xiaozhi Digital Human",
+        "description": "Tap the microphone to talk with Xiaozhi: on-screen avatar, live transcript, tap-to-interrupt replies and Wi-Fi switching.",
+        "font": "components/app_status_ui/ui/fonts/DejaVuSans.ttf",
+        "icon": "design/home-redesign/avatar.png"
+      }
+    }
+  }
+}
