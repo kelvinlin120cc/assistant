@@ -247,6 +247,11 @@ static void handle_message(const char *json, size_t len) {
                                           strlen(text->valuestring));
             }
         }
+        if (strcmp(value, "start") == 0) {
+            /* Server VAD ended the user's utterance and the reply is starting:
+             * the device stops streaming without sending listen-stop. */
+            xiaozhi_emit(APP_XZ_EVT_TTS_START, NULL, 0);
+        }
         if (strcmp(value, "stop") == 0) {
             xiaozhi_emit(APP_XZ_EVT_TTS_STOP, NULL, 0);
         }
@@ -480,7 +485,22 @@ static esp_err_t send_session_command(const char *type, const char *state) {
 }
 
 esp_err_t app_xiaozhi_audio_listen_start(void) {
-    return send_session_command("listen", "start");
+    /* "auto": the server's VAD decides when the utterance ends. The device
+     * keeps streaming and does not send listen-stop after a fixed window. */
+    xiaozhi_ctx_t *ctx = xiaozhi_get_ctx();
+    if (!app_xiaozhi_mqtt_is_connected() || !xiaozhi_udp_is_open() ||
+            ctx->session_id[0] == '\0') {
+        return ESP_ERR_INVALID_STATE;
+    }
+    char msg[224];
+    snprintf(msg, sizeof(msg),
+             "{\"session_id\":\"%s\",\"type\":\"listen\",\"state\":\"start\",\"mode\":\"auto\"}",
+             ctx->session_id);
+    if (publish_json(msg) < 0) {
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "sent listen state=start mode=auto");
+    return ESP_OK;
 }
 
 esp_err_t app_xiaozhi_audio_listen_stop(void) {

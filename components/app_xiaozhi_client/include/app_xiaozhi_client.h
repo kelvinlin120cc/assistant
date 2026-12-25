@@ -39,6 +39,7 @@ typedef enum {
     APP_XZ_EVT_CHANNEL_OPEN,     /**< UDP audio channel ready; server params known. */
     APP_XZ_EVT_CHANNEL_CLOSED,   /**< Audio channel closed (server goodbye or local). */
     APP_XZ_EVT_TTS_STOP,         /**< The server finished speaking; the turn is over. */
+    APP_XZ_EVT_TTS_START,        /**< The server started replying; the utterance is over. */
 } app_xiaozhi_event_t;
 
 typedef void (*app_xiaozhi_cb_t)(app_xiaozhi_event_t event,
@@ -168,7 +169,9 @@ bool app_xiaozhi_audio_is_open(void);
  *  was already open), -1 when the transport is gone. */
 int app_xiaozhi_audio_open_channel(void);
 
-/** Ask the server to start listening (needs an open channel and session id). */
+/** Ask the server to start listening in auto mode (needs an open channel and
+ *  session id). The server's VAD decides when the utterance ends, so the
+ *  device keeps streaming until APP_XZ_EVT_TTS_START arrives. */
 esp_err_t app_xiaozhi_audio_listen_start(void);
 
 /** Tell the server the utterance ended. */

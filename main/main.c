@@ -67,8 +67,10 @@ static struct {
 /** Largest Opus packet the transport carries: a 60 ms packet is three frames of
  *  at most 1275 bytes (RFC 6716). */
 #define APP_AUDIO_FRAME_MAX (3 * 1275)
-/** Frames in the first uplink utterance: 33 x 60 ms is about two seconds. */
-#define APP_UPLINK_FRAMES 100
+/** Safety cap for one uplink utterance: the server VAD normally ends the
+ *  utterance, but silence or a lost reply must not keep the stream open. */
+#define APP_UPLINK_MAX_SECONDS 60
+#define APP_UPLINK_MAX_FRAMES (APP_UPLINK_MAX_SECONDS * 1000 / APP_XIAOZHI_FRAME_DURATION)
 /** Audio tasks must sit BELOW the GSP render task (priority 4): at priority 5
  *  they preempted it, the TE present queue could not be serviced and the panel
  *  reported "spi transmit (queue) color failed". */
@@ -177,11 +179,6 @@ static volatile int s_mic_tap_count;
 #define APP_MIC_DOUBLE_TAP_MS 350
 static TickType_t s_mic_last_tap;
 
-/** Minimum peak PCM amplitude (of 32768) in a 2 s utterance for the server to
- *  be asked to run ASR. Below this the audio is room noise, which the cloud
- *  sometimes interprets as a filler word and answers with unsolicited TTS. */
-#define APP_UTTERANCE_MIN_PEAK 600
-
 /** A microphone tap arrived before the channel was open: start the turn from
  *  the channel-open event instead of dropping the request. */
 static volatile bool s_start_on_channel_open;
@@ -271,6 +268,9 @@ static bool s_reprovisioning;
 /** True while an upstream capture task owns the microphone. Muting pauses that
  *  task's sends; it does not end the assistant's reply. */
 static volatile bool s_uplink_running;
+/** Set when the server VAD ended the utterance (TTS_START) so the capture task
+ *  stops streaming without sending listen-stop. */
+static volatile bool s_uplink_stop_requested;
 /** Captured microphone input is paused by a double tap while the assistant
  *  keeps speaking. A single tap still ends the whole conversation. */
 static volatile bool s_mic_muted;
@@ -613,6 +613,7 @@ static void start_uplink_turn(void) {
         set_state(APP_AS_WIFI_READY, "Connecting...");
         return;
     }
+    s_uplink_stop_requested = false;
     if (xTaskCreatePinnedToCoreWithCaps(audio_uplink_task, "audio_up",
                                         APP_AUDIO_TASK_STACK, NULL,
                                         APP_AUDIO_TASK_PRIO, NULL, APP_AUDIO_CORE,
@@ -666,6 +667,7 @@ static void start_conversation(void) {
 static void stop_conversation(bool interrupt) {
     const bool was_active = s_conversation_active;
     s_conversation_active = false;
+    s_uplink_stop_requested = false;
     s_mic_muted = false;
     sync_mic_icons();
     if (interrupt && was_active) {
@@ -1669,6 +1671,11 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
 #endif
             break;
 #if APP_AUDIO_ENABLE
+        case APP_XZ_EVT_TTS_START:
+            /* Server VAD ended the utterance and the reply is starting: the
+             * capture task stops streaming without sending listen-stop. */
+            s_uplink_stop_requested = true;
+            break;
         case APP_XZ_EVT_TTS_STOP:
             /* The server stopped generating; buffered speech still has to be
              * played. The playback task completes the turn once its queue is
@@ -1877,10 +1884,8 @@ static void audio_playback_task(void *arg) {
     }
 }
 
-/** Uplink: open one listening turn, stream the microphone, close the turn.
- *
- *  A single utterance for the first end-to-end check; turn-taking (VAD or a
- *  push-to-talk input) comes later. */
+/** Uplink: open one listening turn, stream the microphone until the server VAD
+ *  ends the utterance (TTS_START) or the safety cap is reached. */
 static void audio_uplink_task(void *arg) {
     (void)arg;
     /* No breadcrumb()/NVS here: this task's stack lives in PSRAM, and a flash
@@ -1909,8 +1914,9 @@ static void audio_uplink_task(void *arg) {
         return;
     }
     int sent = 0;
+    unsigned frames = 0;
     uint16_t utterance_peak = 0;
-    for (int i = 0; i < APP_UPLINK_FRAMES; ++i) {
+    for (;;) {
         /* The microphone icon is also the stop button: when the user taps it
          * mid-turn this flag drops and the loop unwinds without sending a
          * listen-stop, because the caller already aborted the turn. */
@@ -1921,6 +1927,12 @@ static void audio_uplink_task(void *arg) {
             vTaskDelete(NULL);
             return;
         }
+        if (s_uplink_stop_requested) {
+            /* Server VAD ended the utterance and the reply is starting: stop
+             * streaming without a listen-stop (the server already knows). */
+            ESP_LOGI(TAG, "uplink ended by server VAD after %d frames", sent);
+            break;
+        }
         if (!app_xiaozhi_audio_is_open()) {
             ESP_LOGI(TAG, "uplink stopped: audio channel closed");
             heap_caps_free(frame);
@@ -1928,17 +1940,25 @@ static void audio_uplink_task(void *arg) {
             vTaskDelete(NULL);
             return;
         }
+        if (frames >= APP_UPLINK_MAX_FRAMES) {
+            /* Safety cap: the server never ended the utterance (silence or a
+             * lost reply). Close the turn so ASR still runs on what it got. */
+            ESP_LOGW(TAG, "uplink reached the %d s cap; closing the utterance",
+                     APP_UPLINK_MAX_SECONDS);
+            break;
+        }
         if (s_mic_muted) {
             /* Double tap while speaking: keep the channel and let the server
              * finish the reply, but stop feeding it microphone samples. */
             vTaskDelay(pdMS_TO_TICKS(APP_XIAOZHI_FRAME_DURATION));
+            ++frames;
             continue;
         }
-        const bool trace = (i % 25) == 0;
+        const bool trace = (frames % 25u) == 0;
         size_t len = 0;
         const esp_err_t cap = app_audio_bridge_capture_opus(frame, APP_AUDIO_FRAME_MAX, &len);
         if (trace) {
-            ESP_LOGI(TAG, "uplink %d: capture=%s len=%u", i, esp_err_to_name(cap),
+            ESP_LOGI(TAG, "uplink %u: capture=%s len=%u", frames, esp_err_to_name(cap),
                      (unsigned)len);
         }
         if (cap == ESP_OK) {
@@ -1948,13 +1968,14 @@ static void audio_uplink_task(void *arg) {
             }
             const int sent_bytes = app_xiaozhi_audio_send(frame, len);
             if (trace) {
-                ESP_LOGI(TAG, "uplink %d: send=%d", i, sent_bytes);
+                ESP_LOGI(TAG, "uplink %u: send=%d", frames, sent_bytes);
             }
             if (sent_bytes > 0) {
                 ++sent;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(APP_XIAOZHI_FRAME_DURATION));
+        ++frames;
     }
     heap_caps_free(frame);
 
@@ -1963,27 +1984,12 @@ static void audio_uplink_task(void *arg) {
         vTaskDelete(NULL);
         return;
     }
-    /* Room noise alone is occasionally transcribed by the server as a filler
-     * word ("嗯"), making the assistant reply when nobody spoke. A near-silent
-     * 2 s window is aborted locally instead of triggering ASR/TTS. */
-    if (sent > 0 && utterance_peak < APP_UTTERANCE_MIN_PEAK) {
-        ESP_LOGI(TAG, "silent utterance (peak=%u, frames=%d); aborting without ASR and listening again",
-                 (unsigned)utterance_peak, sent);
-        s_uplink_running = false;
-        (void)app_xiaozhi_audio_abort();
-        vTaskDelay(pdMS_TO_TICKS(200));
-        /* The microphone stays activated: only a second tap turns it off. */
-        if (s_conversation_active && !s_mic_muted) {
-            if (app_xiaozhi_audio_is_open()) {
-                start_uplink_turn();
-            } else {
-                request_audio_channel_reopen();
-            }
-        }
-        vTaskDelete(NULL);
-        return;
+    if (!s_uplink_stop_requested) {
+        /* Safety cap reached: tell the server the utterance is over so it can
+         * run ASR on the audio it received. */
+        (void)app_xiaozhi_audio_listen_stop();
     }
-    (void)app_xiaozhi_audio_listen_stop();
+    s_uplink_stop_requested = false;
     /* A new turn may follow an interrupted reply: accept its audio again.
      * Frames from the aborted reply that arrive before this point were
      * dropped while s_playback_drop was set. */
