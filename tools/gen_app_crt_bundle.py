@@ -9,6 +9,7 @@ lookup succeeds during reconnect.
 from __future__ import annotations
 
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -17,6 +18,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]  # workspace root
 IDF = Path(r"D:\Tool\esp-idf-vibe")
 OPENSSL = Path(r"D:\Tool\msys2\usr\bin\openssl.exe")
+if not OPENSSL.is_file():
+    OPENSSL = Path(shutil.which("openssl") or "openssl")
 DEFAULT_PEM = IDF / "components/mbedtls/esp_crt_bundle/cacrt_all.pem"
 GEN = IDF / "components/mbedtls/esp_crt_bundle/gen_crt_bundle.py"
 COMP = ROOT / "projects/assistant/components/app_xiaozhi_client"
@@ -29,7 +32,16 @@ OUT_H = COMP / "include/app_crt_bundle.h"
 
 
 def main() -> int:
-    chain = CHAIN.read_text(encoding="ascii", errors="ignore")
+    probe = subprocess.run(
+        [str(OPENSSL), "s_client", "-connect", "api.tenclass.net:8883",
+         "-servername", "api.tenclass.net", "-showcerts"],
+        stdin=subprocess.DEVNULL,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    chain = probe.stdout if "BEGIN CERTIFICATE" in probe.stdout else CHAIN.read_text(
+        encoding="ascii", errors="ignore")
     pems = re.findall(r"(?s)-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", chain)
     if len(pems) < 2:
         print("ERROR: certificate chain incomplete in chain.txt", file=sys.stderr)
