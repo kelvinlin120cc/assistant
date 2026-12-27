@@ -18,6 +18,8 @@
 #include "app_wifi_prov.h"
 #include "app_wifi_ui.h"
 #include "app_xiaozhi_client.h"
+#include "app_crt_bundle.h"
+#include "esp_crt_bundle.h"
 #include "esp_iris.h"
 #include "esp_heap_caps.h"
 #include "nvs.h"
@@ -2129,6 +2131,14 @@ void app_main(void) {
     ESP_ERROR_CHECK(app_assistant_state_init());
     ESP_ERROR_CHECK(app_chat_log_init());
     ESP_ERROR_CHECK(app_assistant_state_subscribe(on_state_changed, NULL));
+
+    /* api.tenclass.net's certificate is issued by RapidSSL TLS RSA CA G1, which
+     * the pinned IDF default CA bundle lacks. Install the extended bundle before
+     * OTA, MQTT or any other TLS client starts. */
+    esp_err_t crt_err = esp_crt_bundle_set(app_crt_bundle_data, app_crt_bundle_size);
+    if (crt_err != ESP_OK) {
+        ESP_LOGE(TAG, "custom CA bundle install failed: %s", esp_err_to_name(crt_err));
+    }
 
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_iris_boot_probe());
     iris_ota_support_start();
