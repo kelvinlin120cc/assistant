@@ -44,7 +44,10 @@ static char *build_query_body(const xiaozhi_ctx_t *ctx) {
     cJSON_AddStringToObject(root, "language", "zh-CN");
     cJSON_AddStringToObject(root, "mac_address", ctx->mac);
     cJSON_AddStringToObject(root, "uuid", ctx->client_id);
-    cJSON_AddStringToObject(root, "application", "assistant-1.0.0");
+    char application[64];
+    snprintf(application, sizeof(application), "assistant-%s",
+             xiaozhi_app_version());
+    cJSON_AddStringToObject(root, "application", application);
 
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -56,8 +59,9 @@ static void set_common_headers(esp_http_client_handle_t client, const xiaozhi_ct
     char header[512];
     esp_http_client_set_header(client, "Content-Type", "application/json");
     esp_http_client_set_header(client, "Accept-Language", "zh-CN");
-    esp_http_client_set_header(client, "User-Agent", "esp-mosaico-assistant/1.0.0");
-
+    snprintf(header, sizeof(header), "esp-mosaico-assistant/%s",
+             xiaozhi_app_version());
+    esp_http_client_set_header(client, "User-Agent", header);
     snprintf(header, sizeof(header), "%s", ctx->mac);
     esp_http_client_set_header(client, "Device-Id", header);
     esp_http_client_set_header(client, "Client-Id", ctx->client_id);

@@ -209,6 +209,34 @@ static void set_list_page_visible(app_wifi_ui_handle_t h, bool visible) {
     // Its visibility is owned solely by app_wifi_ui_set_ap_list().
 }
 
+/** Gate the three compiled keyboard layouts independently of pw_page.
+ *  The keyboard widget expands into kb_lower, kb_sym and kb_upper containers
+ *  that own key painting and hit-testing. Hiding them all on the list page
+ *  guarantees no key can cover ap_list even if the pw_page container setter
+ *  fails; opening the password page restores the default lowercase layout. */
+static void set_keyboard_visible(app_wifi_ui_handle_t h, bool visible) {
+    if (!h->bound) {
+        return;
+    }
+    const bool want_lower = visible;
+    const bool want_sym = false;
+    const bool want_upper = false;
+    esp_err_t err = gsp_wifi_select_kb_lower_set_visible(h->gsp, want_lower);
+    esp_err_t serr = gsp_wifi_select_kb_sym_set_visible(h->gsp, want_sym);
+    esp_err_t uerr = gsp_wifi_select_kb_upper_set_visible(h->gsp, want_upper);
+    bool lo = false, sy = false, up = false;
+    (void)gsp_wifi_select_kb_lower_get_visible(h->gsp, &lo);
+    (void)gsp_wifi_select_kb_sym_get_visible(h->gsp, &sy);
+    (void)gsp_wifi_select_kb_upper_get_visible(h->gsp, &up);
+    ESP_LOGI(TAG, "set_visible(kb,%d) err=0x%X/0x%X/0x%X actual=%d/%d/%d",
+             (int)visible, (unsigned)err, (unsigned)serr, (unsigned)uerr,
+             (int)lo, (int)sy, (int)up);
+    if (err != ESP_OK || serr != ESP_OK || uerr != ESP_OK ||
+            lo != want_lower || sy != want_sym || up != want_upper) {
+        ESP_LOGE(TAG, "keyboard visibility mismatch (want=%d)", (int)visible);
+    }
+}
+
 static void set_password_page_visible(app_wifi_ui_handle_t h, bool visible) {
     if (!h->bound) {
         return;
@@ -227,6 +255,7 @@ static void set_password_page_visible(app_wifi_ui_handle_t h, bool visible) {
         gsp_wifi_select_pw_page_get_visible(h->gsp, &actual);
     ESP_LOGI(TAG, "set_visible(pw_page,%d) err=0x%X get=0x%X actual=%d",
              (int)visible, (unsigned)err, (unsigned)gerr, (int)actual);
+    set_keyboard_visible(h, visible);
 }
 
 static void switch_page(app_wifi_ui_handle_t h, app_wifi_ui_page_t page) {

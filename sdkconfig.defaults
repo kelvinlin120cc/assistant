@@ -51,8 +51,9 @@ CONFIG_SPIRAM_MEMTEST=n
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=20480
 CONFIG_ESP_TASK_WDT_INIT=n
 
-CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
-CONFIG_APP_PROJECT_VER="1.0.0"
+# Keep CMake's project(assistant VERSION ...) as the single version source for
+# both the embedded app_desc and the .irisfw manifest release.
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=n
 
 CONFIG_TINYUSB_CDC_COUNT=2
 

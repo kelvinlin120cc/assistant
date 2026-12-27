@@ -6,6 +6,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_websocket_client.h"
+#include "esp_app_desc.h"
 #include "mqtt_client.h"
 #include "app_xiaozhi_client.h"
 
@@ -39,6 +40,13 @@ typedef struct {
 #define XIAOZHI_MQTT_CONNECTED_BIT (1 << 0)
 
 xiaozhi_ctx_t *xiaozhi_get_ctx(void);
+
+/** Firmware version from the flashed app_desc, i.e. the same value as the
+ *  .irisfw manifest release. Avoids a second hardcoded version string. */
+static inline const char *xiaozhi_app_version(void) {
+    const esp_app_desc_t *desc = esp_app_get_description();
+    return (desc != NULL && desc->version[0] != '\0') ? desc->version : "unknown";
+}
 
 /** Emit an event through the configured callback (no-op if unset). */
 void xiaozhi_emit(app_xiaozhi_event_t event, const char *data, size_t len);

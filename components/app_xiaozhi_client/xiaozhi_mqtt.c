@@ -187,7 +187,7 @@ static void handle_mcp_message(cJSON *root) {
         cJSON_AddObjectToObject(result, "capabilities");
         cJSON *info = cJSON_AddObjectToObject(result, "serverInfo");
         cJSON_AddStringToObject(info, "name", "esp-mosaico-assistant");
-        cJSON_AddStringToObject(info, "version", "1.0.0");
+        cJSON_AddStringToObject(info, "version", xiaozhi_app_version());
         char *text = cJSON_PrintUnformatted(reply);
         if (text != NULL) {
             publish_json(text);
