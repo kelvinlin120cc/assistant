@@ -103,6 +103,7 @@ esp_err_t app_status_ui_create(esp_gsp_handle_t ui, app_status_ui_handle_t *out)
      * containers. */
     (void)app_status_ui_set_activation(h, APP_STATUS_ACT_OFFLINE, NULL);
     (void)app_status_ui_set_network(h, false, NULL, 0);
+    (void)app_status_ui_set_battery(h, -1, false);
     (void)app_status_ui_show_page(h, APP_STATUS_PAGE_HOME);
     (void)app_status_ui_set_volume(h, 50, false);
     (void)app_status_ui_set_home_ready(h, false);
@@ -135,6 +136,14 @@ esp_err_t app_status_ui_set_network(app_status_ui_handle_t h, bool connected,
     if (err == ESP_GSP_OK) {
         err = esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_NET_OFF_VISIBLE, !connected);
     }
+    if (err == ESP_GSP_OK) {
+        err = esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_HOME_WIFI_ON_VISIBLE,
+                                  connected);
+    }
+    if (err == ESP_GSP_OK) {
+        err = esp_gsp_set_visible(h->ui, GSP_ASSISTANT_STATUS_BIND_HOME_WIFI_OFF_VISIBLE,
+                                  !connected);
+    }
 
     /* Fill the bars left to right: below three bars the link is only usable for
      * short replies, so those bars are shown in the warning colour. */
@@ -164,6 +173,40 @@ esp_err_t app_status_ui_set_network(app_status_ui_handle_t h, bool connected,
     if (err != ESP_GSP_OK || bar_err != ESP_OK) {
         ESP_LOGE(TAG, "set_network(%d) failed: 0x%X", (int)connected, (unsigned)err);
         return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+esp_err_t app_status_ui_set_battery(app_status_ui_handle_t h, int percent, bool charging) {
+    if (!h) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const uint16_t binds[7] = {
+        GSP_ASSISTANT_STATUS_BIND_HOME_BAT_0_VISIBLE,
+        GSP_ASSISTANT_STATUS_BIND_HOME_BAT_1_VISIBLE,
+        GSP_ASSISTANT_STATUS_BIND_HOME_BAT_2_VISIBLE,
+        GSP_ASSISTANT_STATUS_BIND_HOME_BAT_3_VISIBLE,
+        GSP_ASSISTANT_STATUS_BIND_HOME_BAT_4_VISIBLE,
+        GSP_ASSISTANT_STATUS_BIND_HOME_BAT_5_VISIBLE,
+        GSP_ASSISTANT_STATUS_BIND_HOME_BAT_CHARGE_VISIBLE,
+    };
+    if (percent < 0) {
+        for (size_t i = 0; i < 7; ++i) {
+            (void)esp_gsp_set_visible(h->ui, binds[i], false);
+        }
+        return ESP_OK;
+    }
+    if (percent > 100) {
+        percent = 100;
+    }
+    const int level = charging ? 6 : (percent + 9) / 20;
+    for (size_t i = 0; i < 7; ++i) {
+        const esp_gsp_err_t err = esp_gsp_set_visible(h->ui, binds[i], (int)i == level);
+        if (err != ESP_GSP_OK) {
+            ESP_LOGE(TAG, "set_battery(%d,%d) bind %u failed: 0x%X", percent, (int)charging,
+                     (unsigned)i, (unsigned)err);
+            return ESP_FAIL;
+        }
     }
     return ESP_OK;
 }

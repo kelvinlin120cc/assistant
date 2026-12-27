@@ -61,6 +61,13 @@ esp_err_t app_status_ui_set_status(app_status_ui_handle_t h, const char *text);
 esp_err_t app_status_ui_set_network(app_status_ui_handle_t h, bool connected,
                                     const char *ssid, unsigned bars);
 
+/** Update the home page's top-right battery indicator.
+ *
+ *  @param percent  State of charge 0-100; a negative value hides the icon when
+ *                  no gauge reading is available.
+ *  @param charging true draws the charging icon instead of the level. */
+esp_err_t app_status_ui_set_battery(app_status_ui_handle_t h, int percent, bool charging);
+
 /** Select the activation section and, for @p APP_STATUS_ACT_CODE, its digits.
  *
  *  @param state  Which section to show.

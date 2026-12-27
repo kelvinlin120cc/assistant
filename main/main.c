@@ -19,6 +19,7 @@
 #include "app_wifi_ui.h"
 #include "app_xiaozhi_client.h"
 #include "app_crt_bundle.h"
+#include "bsp/battery.h"
 #include "esp_crt_bundle.h"
 #include "esp_iris.h"
 #include "esp_heap_caps.h"
@@ -138,6 +139,7 @@ static struct {
  *  picker task stall. */
 #define APP_SCAN_TIMEOUT_MS 4000
 #define APP_AP_REFRESH_TICKS 10
+#define APP_BATTERY_REFRESH_TICKS 40
 
 /** One on-device connect attempt, handed from the render task to a worker and
  *  then back to the assistant task through s_connect_queue. The queue owns one
@@ -423,6 +425,22 @@ static void sync_network_card(void) {
     }
     (void)app_status_ui_set_network(application.status_ui, connected, ssid,
                                     bars_from_rssi(rssi));
+}
+
+/** Poll the BQ27220 fuel gauge and update the home battery icon. */
+static void sync_battery_indicator(void) {
+    if (application.status_ui == NULL || application.wifi_picker_active) {
+        return;
+    }
+    bsp_battery_status_t status;
+    if (bsp_battery_read(&status) != ESP_OK) {
+        (void)app_status_ui_set_battery(application.status_ui, -1, false);
+        return;
+    }
+    const bool charging = status.current_ma > 5;
+    ESP_LOGD(TAG, "battery soc=%u%% voltage=%dmV current=%dmA charging=%d",
+             status.state_of_charge, status.voltage_mv, status.current_ma, (int)charging);
+    (void)app_status_ui_set_battery(application.status_ui, status.state_of_charge, charging);
 }
 
 /** Apply one activation state to the settings page. */
@@ -1154,6 +1172,11 @@ static void wifi_picker_task(void *arg) {
                 application.status_ui != NULL) {
             s_sync_card_pending = false;
             sync_network_card();
+            sync_battery_indicator();
+        }
+
+        if ((ticks % APP_BATTERY_REFRESH_TICKS) == 0) {
+            sync_battery_indicator();
         }
 
         if (s_portal_hint_pending) {
@@ -2161,6 +2184,10 @@ void app_main(void) {
     ESP_ERROR_CHECK(iris_screen_mirror_init());
     ESP_ERROR_CHECK(esp_gsp_esp_lcd_start(&config, &display, &application.ui));
     ESP_ERROR_CHECK(iris_screen_mirror_attach(application.ui));
+    esp_err_t bat_err = bsp_battery_init();
+    if (bat_err != ESP_OK) {
+        ESP_LOGW(TAG, "battery gauge unavailable: %s", esp_err_to_name(bat_err));
+    }
     app_status_ui_create(application.ui, &application.status_ui);
     set_state(APP_AS_BOOT, "Booting");
     set_wifi("Wi-Fi starting");
