@@ -242,6 +242,10 @@ void WifiStation::HandleScanResult() {
 
     auto& ssid_manager = SsidManager::GetInstance();
     auto ssid_list = ssid_manager.GetSsidList();
+    /* Scans also complete while the station is already associated (for
+     * example when the on-device picker refreshes its AP list). Keep only the
+     * newest scan and never queue a reconnect on top of a healthy link. */
+    connect_queue_.clear();
     for (int i = 0; i < ap_num; i++) {
         auto ap_record = ap_records[i];
         auto it = std::find_if(ssid_list.begin(), ssid_list.end(), [ap_record](const SsidItem& item) {
@@ -284,6 +288,10 @@ void WifiStation::HandleScanResult() {
 }
 
 void WifiStation::StartConnect() {
+    if (IsConnected()) {
+        connect_queue_.clear();
+        return;
+    }
     auto ap_record = connect_queue_.front();
     connect_queue_.erase(connect_queue_.begin());
     ssid_ = ap_record.ssid;
@@ -331,10 +339,17 @@ void WifiStation::StartConnect() {
         wifi_config.sta.failure_retry_cnt = failure_retry_cnt_;
     }
     wifi_config.sta.listen_interval = 10;
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_set_config failed: %s", esp_err_to_name(err));
+        return;
+    }
 
     reconnect_count_ = 0;
-    ESP_ERROR_CHECK(esp_wifi_connect());
+    err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_connect failed: %s", esp_err_to_name(err));
+    }
 }
 
 int8_t WifiStation::GetRssi() {

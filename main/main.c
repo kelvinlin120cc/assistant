@@ -23,6 +23,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_iris.h"
 #include "esp_heap_caps.h"
+#include "esp_netif.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_log.h"
@@ -1735,6 +1736,26 @@ static void on_xiaozhi_event(app_xiaozhi_event_t event,
     }
 }
 
+/** Some hotspots (notably Windows ICS) advertise a DHCP DNS server that the
+ *  ESP32 cannot resolve against even though the same server works for the PC.
+ *  Install a public resolver as the primary server after the station gets its
+ *  address. The DHCP server is replaced only at the lwIP DNS layer; Wi-Fi
+ *  credentials and the station configuration stay untouched. */
+static void apply_public_dns(void) {
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (sta == NULL) {
+        return;
+    }
+    esp_netif_dns_info_t dns = {0};
+    dns.ip.type = ESP_IPADDR_TYPE_V4;
+    dns.ip.u_addr.ip4.addr = esp_ip4addr_aton("114.114.114.114");
+    esp_err_t err = esp_netif_set_dns_info(sta, ESP_NETIF_DNS_MAIN, &dns);
+    ESP_LOGI(TAG, "DNS main 114.114.114.114: %s", esp_err_to_name(err));
+    dns.ip.u_addr.ip4.addr = esp_ip4addr_aton("223.5.5.5");
+    err = esp_netif_set_dns_info(sta, ESP_NETIF_DNS_BACKUP, &dns);
+    ESP_LOGI(TAG, "DNS backup 223.5.5.5: %s", esp_err_to_name(err));
+}
+
 static void on_wifi_event(app_wifi_prov_event_t event, const char *data, void *ctx) {
     (void)data;
     (void)ctx;
@@ -1752,6 +1773,7 @@ static void on_wifi_event(app_wifi_prov_event_t event, const char *data, void *c
             break;
         case APP_WIFI_PROV_CONNECTED: {
             s_ever_connected = true;
+            apply_public_dns();
             // Connectivity lives on its own line so later stages cannot erase
             // it; the status line belongs to the assistant sequence.
             char ssid[33];
@@ -2084,6 +2106,9 @@ static void assistant_task(void *arg) {
             ota_ready = true;
             break;
         }
+        /* A DHCP DNS server can stop answering after the initial association;
+         * re-assert the public fallback before the next getaddrinfo(). */
+        apply_public_dns();
         apply_activation(APP_STATUS_ACT_FAILED, NULL);
         set_state(APP_AS_ERROR, "OTA query failed");
         if (attempt + 1 < OTA_RETRY_MAX) {

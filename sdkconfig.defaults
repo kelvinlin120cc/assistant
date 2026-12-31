@@ -48,6 +48,12 @@ CONFIG_SPIRAM_SPEED_250M=y
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_SPIRAM_MEMTEST=n
 
+# TLS session buffers and the certificate bundle are larger than the remaining
+# internal heap after the display/audio/network stacks start. Keep mbedTLS
+# allocations in the 21 MB PSRAM pool so reconnects cannot fail with
+# MBEDTLS_ERR_SSL_ALLOC_FAILED (PSA_ERROR_INSUFFICIENT_MEMORY).
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=20480
 CONFIG_ESP_TASK_WDT_INIT=n
 
